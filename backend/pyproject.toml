@@ -12,6 +12,7 @@ dependencies = [
   "aiosqlite>=0.20.0",
   "alembic>=1.14.0",
   "httpx>=0.28.0",
+  "comfy-sdk==0.6.0",
   "pillow>=11.0.0",
 ]
 

@@ -1,7 +1,7 @@
 from datetime import date, timedelta
 import io
 from pathlib import Path
-from PIL import Image
+from PIL import Image, ImageDraw
 import pytest
 
 from app.contracts.product_catalog_contract import ProductCatalogContract
@@ -9,7 +9,7 @@ from app.contracts.voice_faq_contract import VoiceFaqContract
 from app.core.config import get_settings
 from app.core.exceptions import M7Error
 from app.core.storage import FileStorage
-from app.modules.m7_content.adapters.cloud_api_adapter import CloudApiAdapter
+from app.modules.m7_content.adapters.catalogue_draft_adapter import CatalogueDraftAdapter
 from app.modules.m7_content.adapters.local_media_adapter import LocalMediaAdapter
 from app.modules.m7_content.domain.iptc_handler import (
     DIGITAL_SOURCE_TAG,
@@ -171,7 +171,9 @@ def test_rule_evaluator_5_checks_and_cert_boundaries(tmp_path: Path):
 
     for idx, slot in enumerate(IMAGE_SLOTS):
         buf = io.BytesIO()
-        Image.new("RGB", (300, 300), (255, 255, 255)).save(buf, format="PNG")
+        image = Image.new("RGB", (1200, 1200), (255, 255, 255))
+        ImageDraw.Draw(image).rectangle((80, 280, 1120, 920), fill=(100, 100, 100))
+        image.save(buf, format="PNG")
         raw = handler.embed_tags(buf.getvalue(), ai_person_flag=(idx == 1))
         key = f"orgs/org_demo/SKU-00704/{slot}.png"
         mime, size, sha = storage.save_bytes(key, raw, allowed_mimes={"image/png"})
@@ -199,6 +201,8 @@ def test_rule_evaluator_5_checks_and_cert_boundaries(tmp_path: Path):
             file_size=size,
             sha256=sha,
             storage_key=key,
+            width=1200,
+            height=1200,
             ai_person_flag=(idx == 1),
             iptc_verified=True,
         )
@@ -245,6 +249,9 @@ def test_rule_evaluator_5_checks_and_cert_boundaries(tmp_path: Path):
         file_size=vsize,
         sha256=vsha,
         storage_key=vid_key,
+        width=1080,
+        height=1920,
+        duration_sec=15.0,
     )
 
     today = date.today()
@@ -272,8 +279,34 @@ def test_rule_evaluator_5_checks_and_cert_boundaries(tmp_path: Path):
     cert_chk = next(c for c in res_exp["checks"] if c["code"] == "CERT_VALIDITY")
     assert cert_chk["passed"] is False
 
+    # 试验图即使已经落盘并写有 IPTC，也不能作为美国站发布图通过。
+    main = media_map["as_img_0"]
+    small = io.BytesIO()
+    Image.new("RGB", (512, 512), "white").save(small, format="PNG")
+    raw = handler.embed_tags(small.getvalue(), ai_person_flag=False)
+    main.mime_type, main.file_size, main.sha256 = storage.save_bytes(
+        main.storage_key, raw, allowed_mimes={"image/png"}
+    )
+    main.width = main.height = 512
+    res_small = evaluator.evaluate_five_checks(
+        rule=rule, selected_assets=assets, media_by_asset=media_map,
+        certs=certs_ok, storage=storage, today=today,
+    )
+    image_check = next(c for c in res_small["checks"] if c["code"] == "IMAGES_1PLUS4")
+    assert image_check["passed"] is False
+    assert "1000" in image_check["detail"]
 
-async def test_cloud_fallback_and_video_503_hard_gate(monkeypatch: pytest.MonkeyPatch):
+    assets[0].content_json = {"text": "中文标题"}
+    res_chinese = evaluator.evaluate_five_checks(
+        rule=rule, selected_assets=assets, media_by_asset=media_map,
+        certs=certs_ok, storage=storage, today=today,
+    )
+    copy_check = next(c for c in res_chinese["checks"] if c["code"] == "COPY_COMPLIANCE")
+    assert copy_check["passed"] is False
+    assert "中文字符" in copy_check["detail"]
+
+
+async def test_catalogue_drafts_and_unbound_image_route_503(monkeypatch: pytest.MonkeyPatch):
     product = ProductCatalogContract().get_product("org_demo", "SKU-00704")
     faq = VoiceFaqContract().get_faq_for_sku("org_demo", "SKU-00704")
     assert product is not None
@@ -282,13 +315,19 @@ async def test_cloud_fallback_and_video_503_hard_gate(monkeypatch: pytest.Monkey
     monkeypatch.setenv("VIDEO_ENGINE_ENABLED", "false")
     get_settings.cache_clear()
 
-    adapter = CloudApiAdapter()
+    adapter = CatalogueDraftAdapter()
     variants = await adapter.generate_copy_variants(
         product, faq, slot="copy_title", platform="amazon_us", lang="en-US", must_terms=["CrossPilot Lab"]
     )
     assert len(variants) == 3
 
-    img_main = await adapter.generate_slot_image(
+    with pytest.raises(M7Error) as unavailable:
+        await adapter.generate_slot_image(product, slot_idx=0, style="Minimalist", aspect="1:1",
+            avoid_terms=[], selling_points=product.selling_points)
+    assert unavailable.value.http_status == 503
+
+    # Local rendering remains a separately tested utility, never a ComfyUI fallback.
+    img_main = await LocalMediaAdapter().generate_slot_image(
         product,
         slot_idx=0,
         style="Minimalist",

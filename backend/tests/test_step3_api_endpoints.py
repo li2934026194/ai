@@ -1,12 +1,21 @@
 import io
+import base64
 from pathlib import Path
 import subprocess
 import zipfile
 import pytest
 from sqlalchemy import select
+from PIL import Image, ImageDraw
 
 from app.core.config import get_settings
-from app.modules.m7_content.models import M7ApprovalRecord, M7GenerationJob
+from app.modules.m7_content.adapters.comfyui_client import ComfyUIClient
+from app.modules.m7_content.adapters.video_segment_mux import VideoSegmentMux
+from app.modules.m7_content.models import (
+    M7ApprovalRecord,
+    M7ComplianceRule,
+    M7GenerationJob,
+    M7WorkflowRegistry,
+)
 
 
 CREATOR_H = {"X-Actor-Role": "creator", "X-Actor-Id": "u-lin"}
@@ -14,7 +23,83 @@ APPROVER_H = {"X-Actor-Role": "approver", "X-Actor-Id": "u-chen"}
 READONLY_H = {"X-Actor-Role": "manager", "X-Actor-Id": "u-wang"}
 
 
-async def _prepare_copy_and_images(client, sku="SKU-00704", platform="amazon_us"):
+def _test_png():
+    out = io.BytesIO()
+    image = Image.new("RGB", (1200, 1200), "white")
+    ImageDraw.Draw(image).rectangle((80, 280, 1120, 920), fill=(100, 100, 100))
+    image.save(out, format="PNG")
+    return out.getvalue()
+
+
+TEST_VIDEO = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42TEST_VIDEO"
+
+
+async def _prepare_copy_and_images(test_ctx, monkeypatch, sku="SKU-00704", platform="amazon_us"):
+    client = test_ctx["client"]
+    graph = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": "{{reference_image}}"}},
+        "2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0], "filename_prefix": "{{prompt}}"}},
+    }
+    edit_graph = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": "{{image}}"}},
+        "2": {"class_type": "LoadImage", "inputs": {"image": "{{mask}}"}},
+        "3": {"class_type": "LoadImage", "inputs": {"image": "{{reference_image}}"}},
+        "4": {"class_type": "SaveImage", "inputs": {"images": ["1", 0], "filename_prefix": "{{prompt}}"}},
+    }
+    video_graph = {
+        **{str(i + 1): {"class_type": "LoadImage", "inputs": {"image": f"{{{{image_{i}}}}}"}} for i in range(5)},
+        "6": {"class_type": "SaveVideo", "inputs": {"images": ["1", 0], "filename_prefix": "{{prompt}}"}},
+    }
+    segment_graph = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": "{{image}}"}},
+        "2": {"class_type": "VHS_VideoCombine", "inputs": {"duration": "{{duration_sec}}", "filename_prefix": "{{prompt}}"}},
+    }
+    workflows = [
+        ("test-main-image", "MAIN_IMAGE", graph),
+        ("test-image-edit", "IMAGE_EDIT", edit_graph),
+        ("test-short-video", "SHORT_VIDEO", video_graph),
+        ("test-video-segment", "VIDEO_SEGMENT", segment_graph),
+    ]
+    async with test_ctx["session_factory"]() as session:
+        for workflow_id, purpose, api_graph in workflows:
+            session.add(M7WorkflowRegistry(
+                workflow_id=workflow_id, org_id="org_demo", purpose=purpose,
+                version="test", adapter_type="COMFYUI", status="PUBLISHED",
+                config_json={"api_graph": api_graph},
+            ))
+        # The synthetic SKU only proves USB-C; do not require an unsupported BPA-Free claim.
+        rule = await session.scalar(select(M7ComplianceRule).where(
+            M7ComplianceRule.org_id == "org_demo",
+            M7ComplianceRule.platform == platform,
+            M7ComplianceRule.category == "kitchen_appliance",
+        ).limit(1))
+        if rule:
+            rule.lexicon_json = {**(rule.lexicon_json or {}), "must": ["USB-C"]}
+        await session.commit()
+
+    upload = await client.post(
+        "/api/v1/orgs/org_demo/m7/images/reference",
+        headers={**CREATOR_H, "X-Idempotency-Key": f"reference-{sku}-{platform}"},
+        json={
+            "sku": sku,
+            "platform": platform,
+            "file_name": "test-reference.png",
+            "image_base64": base64.b64encode(_test_png()).decode("ascii"),
+        },
+    )
+    assert upload.status_code == 201, upload.text
+
+    prompt_ids = iter(range(100))
+    async def fake_upload(self, _data, *, file_name):
+        return f"test-input/{file_name}"
+    async def fake_submit(self, _graph):
+        return f"test-prompt-{next(prompt_ids)}"
+    async def fake_poll(self, _prompt_id, kind):
+        return TEST_VIDEO if kind == "VIDEO" else _test_png()
+    monkeypatch.setattr(ComfyUIClient, "upload_image", fake_upload)
+    monkeypatch.setattr(ComfyUIClient, "submit", fake_submit)
+    monkeypatch.setattr(ComfyUIClient, "poll", fake_poll)
+
     # M7-1: 生成并采纳 4 个核心文案
     for slot in ("copy_title", "copy_bullets", "copy_desc", "copy_kw"):
         r = await client.post(
@@ -25,6 +110,16 @@ async def _prepare_copy_and_images(client, sku="SKU-00704", platform="amazon_us"
         assert r.status_code == 200, r.text
         variants = r.json()["data"]["variants"]
         assert len(variants) == 3
+        # Generated copy remains a draft until a creator resolves scan findings.
+        edited = await client.put(
+            f"/api/v1/orgs/org_demo/m7/copy/assets/{variants[0]['asset_id']}",
+            headers=CREATOR_H,
+            json={
+                "text": "USB-C 5V/2A mini vacuum sealer with 60 kPa suction and 210 g weight.",
+                "version": variants[0]["version"],
+            },
+        )
+        assert edited.status_code == 200, edited.text
         sel = await client.post(
             f"/api/v1/orgs/org_demo/m7/copy/assets/{variants[0]['asset_id']}/select",
             headers=CREATOR_H,
@@ -45,6 +140,29 @@ async def _prepare_copy_and_images(client, sku="SKU-00704", platform="amazon_us"
     assert len(slots) == 5
     assert all(s["iptc_verified"] is True for s in slots)
     return slots
+
+
+@pytest.mark.anyio
+async def test_single_image_trial_keeps_existing_detail_images(test_ctx, monkeypatch):
+    client = test_ctx["client"]
+    await _prepare_copy_and_images(test_ctx, monkeypatch)
+    trial = await client.post(
+        "/api/v1/orgs/org_demo/m7/images/batch",
+        headers={**CREATOR_H, "X-Idempotency-Key": "single-main-trial"},
+        json={"sku": "SKU-00704", "platform": "amazon_us", "image_count": 1},
+    )
+    assert trial.status_code == 202, trial.text
+    synced = await client.post(
+        f"/api/v1/orgs/org_demo/m7/jobs/{trial.json()['data']['job_id']}/sync",
+        headers=CREATOR_H,
+    )
+    assert synced.json()["data"]["status"] == "SUCCEEDED"
+    assert [item["asset_slot"] for item in synced.json()["data"]["slots"]] == ["img_0"]
+    summary = await client.get(
+        "/api/v1/orgs/org_demo/m7/packages/SKU-00704/summary?platform=amazon_us",
+        headers=CREATOR_H,
+    )
+    assert len(summary.json()["data"]["buyer_preview"]["images"]) == 5
 
 
 async def test_copy_scan_edit_lock_and_restore(test_ctx):
@@ -119,7 +237,7 @@ async def test_copy_scan_edit_lock_and_restore(test_ctx):
 async def test_video_503_hard_gate_preserves_prior_assets(test_ctx, monkeypatch: pytest.MonkeyPatch):
     client = test_ctx["client"]
     storage_dir: Path = test_ctx["storage_dir"]
-    await _prepare_copy_and_images(client)
+    await _prepare_copy_and_images(test_ctx, monkeypatch)
 
     # 场景 A：VIDEO_ENGINE_ENABLED=false
     monkeypatch.setenv("VIDEO_ENGINE_ENABLED", "false")
@@ -127,7 +245,11 @@ async def test_video_503_hard_gate_preserves_prior_assets(test_ctx, monkeypatch:
     r_disabled = await client.post(
         "/api/v1/orgs/org_demo/m7/videos/generate",
         headers=CREATOR_H,
-        json={"sku": "SKU-00704", "platform": "amazon_us"},
+        json={"sku": "SKU-00704", "platform": "amazon_us", "segments": [
+            {"seg_idx": 0, "slot_idx": 0, "duration_sec": 3},
+            {"seg_idx": 1, "slot_idx": 2, "duration_sec": 8},
+            {"seg_idx": 2, "slot_idx": 4, "duration_sec": 4},
+        ]},
     )
     assert r_disabled.status_code == 503
     assert r_disabled.json()["code"] == "M7-5031"
@@ -139,10 +261,18 @@ async def test_video_503_hard_gate_preserves_prior_assets(test_ctx, monkeypatch:
     r_noff = await client.post(
         "/api/v1/orgs/org_demo/m7/videos/generate",
         headers=CREATOR_H,
-        json={"sku": "SKU-00704", "platform": "amazon_us"},
+        json={"sku": "SKU-00704", "platform": "amazon_us", "segments": [
+            {"seg_idx": 0, "slot_idx": 0, "duration_sec": 3},
+            {"seg_idx": 1, "slot_idx": 2, "duration_sec": 8},
+            {"seg_idx": 2, "slot_idx": 4, "duration_sec": 4},
+        ]},
     )
-    assert r_noff.status_code == 503
-    assert r_noff.json()["code"] == "M7-5031"
+    assert r_noff.status_code == 202, r_noff.text
+    job_id = r_noff.json()["data"]["job_id"]
+    for _ in range(3):
+        no_ffmpeg_sync = await client.post(f"/api/v1/orgs/org_demo/m7/jobs/{job_id}/sync", headers=CREATOR_H)
+    assert no_ffmpeg_sync.json()["data"]["status"] == "FAILED"
+    assert no_ffmpeg_sync.json()["data"]["error_code"] == "M7-5031"
 
     # 硬断言：绝不产出任何空 .mp4，且前序 4 文案 + 5 套图 (6/8) 完整保留
     mp4s = list(storage_dir.rglob("*.mp4"))
@@ -159,12 +289,12 @@ async def test_video_503_hard_gate_preserves_prior_assets(test_ctx, monkeypatch:
             await s.scalars(
                 select(M7GenerationJob).where(
                     M7GenerationJob.sku == "SKU-00704",
-                    M7GenerationJob.job_type == "VIDEO_15S",
+                    M7GenerationJob.job_type == "COMFY_VIDEO",
                     M7GenerationJob.status == "FAILED",
                 )
             )
         ).all()
-        assert len(failed_jobs) == 2
+        assert len(failed_jobs) == 1
         assert all(j.error_code == "M7-5031" for j in failed_jobs)
     get_settings.cache_clear()
 
@@ -173,25 +303,34 @@ async def test_full_e2e_workflow_iptc_rbac_invalidation_and_export(
     test_ctx, monkeypatch: pytest.MonkeyPatch
 ):
     client = test_ctx["client"]
-    slots = await _prepare_copy_and_images(client)
+    slots = await _prepare_copy_and_images(test_ctx, monkeypatch)
 
     # 1. 单图重绘与局部对比（仅变 img_2，其余 4 张不变）
     regen = await client.post(
         "/api/v1/orgs/org_demo/m7/images/slots/2/regenerate",
         headers=CREATOR_H,
-        json={"sku": "SKU-00704", "platform": "amazon_us", "instruction": "Highlight 60kPa"},
+        json={"sku": "SKU-00704", "platform": "amazon_us", "instruction": "Highlight 60kPa", "version": slots[2]["version"]},
     )
-    assert regen.status_code == 200
-    assert regen.json()["data"]["version"] == 2
-    assert regen.json()["data"]["before_media_url"] == slots[2]["media_url"]
+    assert regen.status_code == 202
+    regen_sync = await client.post(f"/api/v1/orgs/org_demo/m7/jobs/{regen.json()['data']['job_id']}/sync", headers=CREATOR_H)
+    assert regen_sync.json()["data"]["status"] == "SUCCEEDED"
+    assert regen_sync.json()["data"]["slots"][0]["version"] == 2
+    assert regen_sync.json()["data"]["slots"][0]["before_media_url"] == slots[2]["media_url"]
 
+    mask = Image.new("RGB", (1200, 1200), "black")
+    ImageDraw.Draw(mask).rectangle((400, 400, 800, 800), fill="white")
+    mask_buffer = io.BytesIO()
+    mask.save(mask_buffer, format="PNG")
     inp = await client.post(
         "/api/v1/orgs/org_demo/m7/images/slots/3/inpaint",
         headers=CREATOR_H,
-        json={"sku": "SKU-00704", "platform": "amazon_us", "instruction": "Clean table"},
+        json={"sku": "SKU-00704", "platform": "amazon_us", "instruction": "Clean table", "version": slots[3]["version"],
+              "mask_png_base64": base64.b64encode(mask_buffer.getvalue()).decode("ascii")},
     )
-    assert inp.status_code == 200
-    assert "before_media_url" in inp.json()["data"]
+    assert inp.status_code == 202
+    inpaint_sync = await client.post(f"/api/v1/orgs/org_demo/m7/jobs/{inp.json()['data']['job_id']}/sync", headers=CREATOR_H)
+    assert inpaint_sync.json()["data"]["status"] == "SUCCEEDED"
+    assert "before_media_url" in inpaint_sync.json()["data"]["slots"][0]
 
     # 2. A+ 长页组装（带 XSS 测试验证转义）
     aplus = await client.post(
@@ -202,24 +341,30 @@ async def test_full_e2e_workflow_iptc_rbac_invalidation_and_export(
     assert aplus.status_code == 200
     assert "<section" in aplus.json()["data"]["html"]
 
-    # 3. 模拟可用 FFmpeg（写入合法 ftyp mp4 字节）完成第 8/8 项视频合成与分镜修改/重做
-    def _fake_ffmpeg_run(cmd, **_kwargs):
-        out_path = Path(cmd[-1])
-        out_path.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42FAKE_VIDEO_STREAM")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
+    # 3. 验证真实异步视频任务/分段替换的数据流；媒体工具边界由测试替身覆盖。
     monkeypatch.setenv("VIDEO_ENGINE_ENABLED", "true")
-    monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/ffmpeg")
-    monkeypatch.setattr("subprocess.run", _fake_ffmpeg_run)
+    async def fake_inspect(self, _data):
+        return {"width": 1080, "height": 1920, "duration": 15.0, "aspect_ratio": 9 / 16}
+    async def fake_replace(self, original, _replacement, *, start_sec, duration_sec):
+        return original
+    monkeypatch.setattr(VideoSegmentMux, "inspect", fake_inspect)
+    monkeypatch.setattr(VideoSegmentMux, "replace", fake_replace)
     get_settings.cache_clear()
 
     vid = await client.post(
         "/api/v1/orgs/org_demo/m7/videos/generate",
         headers={**CREATOR_H, "X-Idempotency-Key": "vid-00704"},
-        json={"sku": "SKU-00704", "platform": "amazon_us"},
+        json={"sku": "SKU-00704", "platform": "amazon_us", "segments": [
+            {"seg_idx": 0, "slot_idx": 0, "duration_sec": 3},
+            {"seg_idx": 1, "slot_idx": 2, "duration_sec": 8},
+            {"seg_idx": 2, "slot_idx": 4, "duration_sec": 4},
+        ]},
     )
-    assert vid.status_code == 200
-    vid_media_url = vid.json()["data"]["media_url"]
+    assert vid.status_code == 202, vid.text
+    vid_sync = await client.post(f"/api/v1/orgs/org_demo/m7/jobs/{vid.json()['data']['job_id']}/sync", headers=CREATOR_H)
+    assert vid_sync.json()["data"]["status"] == "SUCCEEDED"
+    video_summary = await client.get("/api/v1/orgs/org_demo/m7/packages/SKU-00704/summary?platform=amazon_us", headers=CREATOR_H)
+    vid_media_url = video_summary.json()["data"]["buyer_preview"]["video"]["media_url"]
 
     # 分镜热编辑 + 单镜重做
     seg_edit = await client.put(
@@ -235,7 +380,9 @@ async def test_full_e2e_workflow_iptc_rbac_invalidation_and_export(
         headers=CREATOR_H,
         json={"sku": "SKU-00704", "platform": "amazon_us"},
     )
-    assert seg_regen.status_code == 200
+    assert seg_regen.status_code == 202
+    seg_sync = await client.post(f"/api/v1/orgs/org_demo/m7/jobs/{seg_regen.json()['data']['job_id']}/sync", headers=CREATOR_H)
+    assert seg_sync.json()["data"]["status"] == "SUCCEEDED"
 
     # 读取二进制媒体流校验
     media_bin = await client.get(vid_media_url, headers=READONLY_H)

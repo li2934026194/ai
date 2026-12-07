@@ -40,6 +40,10 @@ export function getApiActorState(): ActorHeadersState {
   return { ...actorState };
 }
 
+export function setApiAccessToken(token: string): void {
+  sessionStorage.setItem("crosspilot_access_token", token);
+}
+
 export const httpClient: AxiosInstance = axios.create({
   baseURL: "",
   timeout: 45000,
@@ -50,6 +54,8 @@ httpClient.interceptors.request.use((config) => {
   config.headers["X-Actor-Role"] = actorState.role;
   config.headers["X-Actor-Id"] = actorState.actorId;
   config.headers["X-Org-Id"] = actorState.orgId;
+  const token = sessionStorage.getItem("crosspilot_access_token");
+  if (token) config.headers["Authorization"] = `Bearer ${token}`;
   return config;
 });
 
@@ -60,6 +66,7 @@ export async function apiRequest<T>(
     data?: unknown;
     params?: Record<string, string | number | undefined>;
     idempotencyKey?: string;
+    timeoutMs?: number;
   }
 ): Promise<T> {
   const url = `/api/v1/orgs/${encodeURIComponent(actorState.orgId)}/m7${path}`;
@@ -69,6 +76,7 @@ export async function apiRequest<T>(
       url,
       data: options?.data,
       params: options?.params,
+      timeout: options?.timeoutMs,
       headers: options?.idempotencyKey
         ? { "X-Idempotency-Key": options.idempotencyKey }
         : undefined,

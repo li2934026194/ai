@@ -8,9 +8,9 @@ from app.core.audit import write_audit_event
 from app.core.auth_rbac import ActorContext
 from app.core.exceptions import M7Error
 from app.mocks.seed_data import ensure_seed_data
-from app.modules.m7_content.adapters.cloud_api_adapter import CloudApiAdapter
+from app.modules.m7_content.adapters.catalogue_draft_adapter import CatalogueDraftAdapter
 from app.modules.m7_content.domain.lexicon_scanner import LexiconScanner
-from app.modules.m7_content.models import M7GenerationAsset, M7GenerationJob
+from app.modules.m7_content.models import M7GenerationAsset, M7GenerationJob, M7WorkflowRegistry, M7AgentRun
 from app.modules.m7_content.repository import M7Repository
 from app.modules.m7_content.schemas import (
     CORE_COPY_SLOTS,
@@ -43,11 +43,150 @@ def _asset_to_dict(a: M7GenerationAsset) -> dict:
 
 
 class CopyService:
+    async def polish_job(self, session, *, org_id, job_id, actor, trace_id):
+        from app.modules.m7_content.adapters.text_model_polisher import polish
+        from app.core.config import get_settings
+
+        repo = M7Repository(session)
+        job = await repo.get_job(org_id, job_id)
+        if not job or job.job_type != "COPY":
+            raise M7Error("M7-4041", "文案任务不存在", http_status=404)
+        if job.status != "SUCCEEDED":
+            raise M7Error("M7-4091", "文案草稿尚未生成完成", http_status=409)
+
+        assets = list(
+            (
+                await session.scalars(
+                    select(M7GenerationAsset)
+                    .where(
+                        M7GenerationAsset.org_id == org_id,
+                        M7GenerationAsset.job_id == job_id,
+                        M7GenerationAsset.deleted_at.is_(None),
+                    )
+                    .order_by(M7GenerationAsset.variant_idx)
+                )
+            ).all()
+        )
+        if len(assets) != 3:
+            raise M7Error("M7-4091", "请先生成完整三组事实草稿", http_status=409)
+
+        settings = get_settings()
+        if all(
+            asset.edit_status == "AI_POLISHED"
+            and (asset.content_json or {}).get("source") == "llm_polished"
+            and asset.content_json.get("model") == settings.CONTENT_LLM_MODEL
+            and asset.content_json.get("provider_base_url")
+            == settings.CONTENT_LLM_BASE_URL.rstrip("/")
+            for asset in assets
+        ):
+            return {"variants": [_asset_to_dict(a) for a in assets], "reused": True}
+
+        versions = {a.asset_id: a.version for a in assets}
+        evidence = await session.scalar(
+            select(M7AgentRun).where(
+                M7AgentRun.org_id == org_id,
+                M7AgentRun.job_id == job_id,
+            )
+        )
+        if not evidence:
+            raise M7Error("M7-4091", "任务缺少商品事实快照，请重新生成", http_status=409)
+        facts = dict(evidence.facts_json)
+        drafts = [a.orig_content_json for a in assets]
+
+        # Release the DB transaction while the external request runs.
+        await session.commit()
+        results = await polish(
+            facts,
+            drafts,
+            lang=job.params_json.get("lang", "en-US"),
+            slot=job.params_json["asset_slot"],
+            platform=job.platform,
+        )
+
+        fresh_assets = list(
+            (
+                await session.scalars(
+                    select(M7GenerationAsset)
+                    .where(
+                        M7GenerationAsset.org_id == org_id,
+                        M7GenerationAsset.job_id == job_id,
+                        M7GenerationAsset.deleted_at.is_(None),
+                    )
+                    .order_by(M7GenerationAsset.variant_idx)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
+        if len(fresh_assets) != 3 or any(
+            asset.asset_id not in versions or versions[asset.asset_id] != asset.version
+            for asset in fresh_assets
+        ):
+            await session.rollback()
+            raise M7Error("M7-4091", "润色期间文案已修改或删除，请刷新后重试", http_status=409)
+
+        product = await self.catalog.aget_product(session, org_id, job.sku)
+        rule = await repo.get_rule(org_id, job.platform, product.category) if product else None
+        assets_by_variant = {asset.variant_idx: asset for asset in fresh_assets}
+        for result in results:
+            asset = assets_by_variant.get(result.get("variant_idx"))
+            if asset is None:
+                await session.rollback()
+                raise M7Error("M7-5033", "文案模型返回了无法匹配的候选版本，原稿保留", http_status=503)
+            text = result["text"].strip()
+            scan = self.scanner.scan(
+                text,
+                slot=asset.asset_slot,
+                rule=rule,
+                platform=job.platform,
+                extra_must=job.params_json.get("extra_must", []),
+                extra_ban=job.params_json.get("extra_ban", []),
+            )
+            asset.content_json = {
+                **(asset.content_json or {}),
+                "text": text,
+                "source": "llm_polished",
+                "model": settings.CONTENT_LLM_MODEL,
+                "provider_base_url": settings.CONTENT_LLM_BASE_URL.rstrip("/"),
+                "translation_review_required": True,
+                "review_flags": [
+                    *(asset.content_json or {}).get("review_flags", []),
+                    "人工核对翻译、事实及商家声明；自动规则不能证明无幻觉",
+                ],
+            }
+            if asset.asset_slot == "copy_bullets":
+                asset.content_json["bullets"] = text.splitlines()
+            asset.scan_result_json = scan.to_dict()
+            asset.version += 1
+            asset.edit_status = "AI_POLISHED"
+            asset.last_edited_by = actor.user_id
+
+        await repo.invalidate_active_approvals(org_id, job.sku, job.platform, "COPY_POLISHED")
+        evidence.result_json = {
+            **(evidence.result_json or {}),
+            "polished_variants": results,
+            "polish_model": settings.CONTENT_LLM_MODEL,
+            "polish_trace_id": trace_id,
+        }
+        await write_audit_event(
+            session,
+            org_id=org_id,
+            sku=job.sku,
+            action="COPY_POLISHED",
+            actor_id=actor.user_id,
+            actor_role=actor.role,
+            ok=True,
+            sentence_zh="文案模型润色三组文案，事实原稿保留，待人工复核",
+            trace_id=trace_id,
+        )
+        await session.commit()
+        return {"variants": [_asset_to_dict(a) for a in fresh_assets], "reused": False}
+
     def __init__(self) -> None:
         self.catalog = ProductCatalogContract()
         self.faq = VoiceFaqContract()
         self.scanner = LexiconScanner()
-        self.adapter = CloudApiAdapter()
+        self.adapter = CatalogueDraftAdapter()
 
     async def list_available_products(self, session: AsyncSession, org_id: str) -> list[dict]:
         await ensure_seed_data(session, org_id=org_id)
@@ -74,6 +213,9 @@ class CopyService:
                     "brand_name": p.brand_name,
                     "specs": p.specs,
                     "selling_points": p.selling_points,
+                    "data_source": p.data_source,
+                    "source_reference": p.source_reference,
+                    "generation_ready": p.data_source in {"INTERNAL", "OPEN_PUBLIC"} and bool(p.source_reference),
                     "faq": {
                         "pain_points": faq_snap.pain_points,
                         "faq_pairs": faq_snap.faq_pairs,
@@ -101,9 +243,13 @@ class CopyService:
         product = await self.catalog.aget_product(session, org_id, req.sku)
         if not product:
             raise M7Error("M7-4041", f"未找到可用商品 SKU: {req.sku}", http_status=404)
+        if product.data_source not in {"INTERNAL", "OPEN_PUBLIC"} or not product.source_reference:
+            raise M7Error("M7-4221", "商品来源尚未核实，请在商品主档录入真实资料和来源凭据；禁止使用演示数据生成", http_status=422)
 
         existing_job = await repo.get_job_by_idempotency(org_id, idempotency_key)
         if existing_job:
+            if existing_job.job_type != "COPY" or existing_job.params_json != req.model_dump():
+                raise M7Error("M7-4091", "幂等键已用于不同请求", http_status=409)
             res = await session.scalars(
                 select(M7GenerationAsset)
                 .where(
@@ -119,6 +265,40 @@ class CopyService:
                 "variants": [_asset_to_dict(a) for a in res.all()],
             }
 
+        if not req.force:
+            # 同一商品同一槽位已经生成过，就直接复用库里那一批，不再调用模型也不产生新任务。
+            latest = await session.scalar(
+                select(M7GenerationAsset)
+                .where(
+                    M7GenerationAsset.org_id == org_id,
+                    M7GenerationAsset.sku == req.sku,
+                    M7GenerationAsset.platform == req.platform,
+                    M7GenerationAsset.asset_slot == req.asset_slot,
+                    M7GenerationAsset.deleted_at.is_(None),
+                )
+                .order_by(M7GenerationAsset.version.desc())
+                .limit(1)
+            )
+            if latest:
+                variants = (
+                    await session.scalars(
+                        select(M7GenerationAsset)
+                        .where(
+                            M7GenerationAsset.org_id == org_id,
+                            M7GenerationAsset.job_id == latest.job_id,
+                            M7GenerationAsset.deleted_at.is_(None),
+                        )
+                        .order_by(M7GenerationAsset.variant_idx)
+                    )
+                ).all()
+                if variants:
+                    return {
+                        "job_id": latest.job_id,
+                        "idempotent_reused": True,
+                        "reused": True,
+                        "variants": [_asset_to_dict(a) for a in variants],
+                    }
+
         rule = await repo.get_rule(org_id, req.platform, product.category)
         faq_snap = await self.faq.aget_faq_for_sku(session, org_id, req.sku)
         must_terms = list(
@@ -126,14 +306,23 @@ class CopyService:
         )
 
         job_id = f"job_{uuid.uuid4().hex[:14]}"
+        workflow = await session.scalar(select(M7WorkflowRegistry).where(
+            M7WorkflowRegistry.org_id == org_id, M7WorkflowRegistry.purpose == "COPYWRITING",
+            M7WorkflowRegistry.adapter_type == "DETERMINISTIC", M7WorkflowRegistry.status == "PUBLISHED").limit(1))
+        if not workflow:
+            workflow = M7WorkflowRegistry(workflow_id=f"wf_{uuid.uuid4().hex[:20]}", org_id=org_id,
+                purpose="COPYWRITING", version="2.0.0", adapter_type="DETERMINISTIC", status="PUBLISHED",
+                config_json={"variants": 3, "strategy": "WorkflowTemplateContentStrategy"})
+            session.add(workflow)
+            await session.flush()
         job = M7GenerationJob(
             job_id=job_id,
             org_id=org_id,
             sku=req.sku,
             job_type="COPY",
             platform=req.platform,
-            workflow_id="wf_copy_v1",
-            workflow_version="1.0.0",
+            workflow_id=workflow.workflow_id,
+            workflow_version=workflow.version,
             idempotency_key=idempotency_key,
             status="RUNNING",
             progress=40,
@@ -185,6 +374,13 @@ class CopyService:
 
         job.status = "SUCCEEDED"
         job.progress = 100
+        session.add(M7AgentRun(run_id=f"run_{uuid.uuid4().hex[:20]}", org_id=org_id, job_id=job_id,
+            strategy="WorkflowTemplateContentStrategy", created_by=actor.user_id,
+            facts_json={"sku": product.sku, "name": product.name, "brand": product.brand_name,
+                "specs": product.specs, "selling_points": product.selling_points,
+                "faq": {"pain_points": faq_snap.pain_points, "faq_pairs": faq_snap.faq_pairs},
+                "source_reference": product.source_reference, "data_source": product.data_source},
+            result_json={"variants": [v.content for v in variants], "trace_id": trace_id}))
         await write_audit_event(
             session,
             org_id=org_id,
@@ -193,7 +389,7 @@ class CopyService:
             actor_id=actor.user_id,
             actor_role=actor.role,
             ok=True,
-            sentence_zh=f"{actor.display_name} 为 {req.sku}（{req.platform}）生成了 {req.asset_slot} 的 3 组多语言候选文案",
+            sentence_zh=f"{actor.display_name} 为 {req.sku}（{req.platform}）生成了 {req.asset_slot} 的 5 组多语言候选文案",
             payload={"job_id": job_id, "slot": req.asset_slot, "platform": req.platform},
             trace_id=trace_id,
         )

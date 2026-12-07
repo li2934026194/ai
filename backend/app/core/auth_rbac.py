@@ -218,7 +218,7 @@ async def get_actor_context(
         display_name = str(claims.get("name", user_id))
         auth_mode = "jwt"
     else:
-        if not settings.M7_ENABLE_DEMO_ROLE_SWITCH:
+        if not settings.M7_ENABLE_DEMO_ROLE_SWITCH or settings.M7_ENV == "production":
             raise M7Error("M7-4011", "演示切岗已关闭，请先通过账号密码登录获取 Bearer 令牌", http_status=401)
         role = (x_actor_role or "creator").strip()
         user_id = (x_actor_id or f"demo-{role}").strip()
@@ -262,6 +262,8 @@ async def get_actor_context(
     user_row = await session.scalar(
         select(M8UserAccount).where(M8UserAccount.org_id == org_ctx.org_id, M8UserAccount.user_id == user_id)
     )
+    if auth_mode == "jwt" and not user_row:
+        raise M7Error("M7-4011", "登录账号不存在或已移除，请重新登录", http_status=401)
     if user_row:
         if not user_row.is_active:
             await write_audit_event(
@@ -278,6 +280,11 @@ async def get_actor_context(
             await session.commit()
             raise M7Error("M7-4031", f"账号 {user_id} 已停用，禁止访问平台", http_status=403)
         allowed_shops = tuple(user_row.allowed_shop_ids_json or [])
+        if auth_mode == "jwt":
+            role = user_row.role_code
+            display_name = user_row.display_name
+            if role not in ROLE_PERMISSIONS:
+                raise M7Error("M7-4031", "账号当前角色无效", http_status=403)
 
     return ActorContext(
         user_id=user_id,

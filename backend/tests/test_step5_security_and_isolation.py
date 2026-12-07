@@ -104,7 +104,7 @@ async def test_multi_tenant_isolation_and_all_5_skus(test_ctx):
     empty_inpaint = await client.post(
         "/api/v1/orgs/org_demo/m7/images/slots/1/inpaint",
         headers=hdr_a,
-        json={"sku": "FAN-203", "platform": "shopee_th", "instruction": "   "},
+        json={"sku": "FAN-203", "platform": "shopee_th", "instruction": "   ", "version": 1},
     )
     assert empty_inpaint.status_code == 422
     assert empty_inpaint.json()["code"] == "M7-4001"

@@ -32,4 +32,4 @@ class VoiceFaqContract:
                 pain_points=row.pain_points_json or [],
                 faq_pairs=row.faq_pairs_json or [],
             )
-        return self.get_faq_for_sku(org_id, sku)
+        return VoiceFaqSnapshot(org_id=org_id, sku=sku)

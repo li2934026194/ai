@@ -7,8 +7,11 @@ from app.modules.m1_cs.vector_store import EMBED_DIM, deterministic_embed, milvu
 
 
 @pytest.mark.asyncio
-async def test_healthz_reports_infra_matrix_and_adapters(test_ctx, tmp_path):
+async def test_healthz_reports_infra_matrix_and_adapters(test_ctx, tmp_path, monkeypatch):
     client: AsyncClient = test_ctx["client"]
+    # This test exercises the deterministic PostgreSQL fallback and must not
+    # depend on an operator's optional remote Milvus configuration.
+    monkeypatch.setattr(milvus_adapter.settings, "MILVUS_URI", "")
 
     r = await client.get("/healthz")
     assert r.status_code == 200

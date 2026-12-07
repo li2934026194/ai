@@ -272,6 +272,9 @@ class M4SelectionService:
                 existing_prod.sale_price_usd = cand.target_price_usd
                 existing_prod.approver = actor.display_name
                 existing_prod.decision_reason = req.note
+                if cand.source_nature == "internal_live":
+                    existing_prod.data_source = "INTERNAL"
+                    existing_prod.source_reference = f"m4_candidate:{cand.candidate_id}"
             else:
                 session.add(
                     M0Product(
@@ -285,6 +288,10 @@ class M4SelectionService:
                         origin="M4_APPROVED",
                         approver=actor.display_name,
                         decision_reason=req.note,
+                        data_source=("INTERNAL" if cand.source_nature == "internal_live" else "UNVERIFIED"),
+                        source_reference=(
+                            f"m4_candidate:{cand.candidate_id}" if cand.source_nature == "internal_live" else None
+                        ),
                         unit_cost_usd=landed_cost_usd,
                         sale_price_usd=cand.target_price_usd,
                         selling_points_json=[f"选品综合分 {cand.total_score}", f"预估毛利率 {cand.est_margin_pct*100:.2f}%"],

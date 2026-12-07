@@ -6,9 +6,12 @@ import M7RelayBar from "@/components/M7RelayBar.vue";
 import { ALL_9_ROLES, usePermission } from "@/composables/usePermission";
 import { useM7ComplianceStore } from "@/stores/m7Compliance";
 import { highlightCopyHtml, useM7CopyStore } from "@/stores/m7Copy";
+import { m7Api } from "@/api/m7";
 import { useM7MediaStore } from "@/stores/m7Media";
 import { useM7WorkspaceStore } from "@/stores/m7Workspace";
 import M7CompliancePackView from "@/views/m7/M7CompliancePackView.vue";
+import M7ImageStudio from "@/views/m7/M7ImageStudio.vue";
+import M7VideoAplusView from "@/views/m7/M7VideoAplusView.vue";
 import { MODULE_DEFS, PAGE_FLOW_META } from "@/data/navigation";
 import appRouter from "@/router";
 
@@ -70,6 +73,27 @@ describe("M7 Frontend RBAC, Compliance & Components", () => {
     }
   });
 
+  it("generates all four core slots without automatically adopting", async () => {
+    const ws = useM7WorkspaceStore();
+    ws.currentSku = "TEST-ONLY";
+    ws.platform = "amazon_us";
+    const generate = vi.spyOn(m7Api, "generateCopy").mockImplementation(async (payload) => ({
+      job_id: "job-" + payload.asset_slot, variants: [],
+    }));
+    const polish = vi.spyOn(m7Api, "polishCopy").mockResolvedValue({ variants: [], reused: false });
+    const select = vi.spyOn(m7Api, "selectCopyAsset");
+    const copy = useM7CopyStore();
+    await copy.generateAllCoreVariants();
+    expect(generate).toHaveBeenCalledTimes(4);
+    // 后台搜索词用确定性短词，不走文案模型，避免模型 503 卡住采纳。
+    expect(polish).toHaveBeenCalledTimes(3);
+    expect(generate.mock.calls.map(([payload]) => payload.asset_slot)).toEqual([
+      "copy_title", "copy_bullets", "copy_desc", "copy_kw",
+    ]);
+    expect(select).not.toHaveBeenCalled();
+    generate.mockRestore(); polish.mockRestore(); select.mockRestore();
+  });
+
   it("handles copy chips deduplication, regex metacharacters, XSS escape & empty edit guard", async () => {
     const copy = useM7CopyStore();
     copy.extraMust = "CrossPilot Lab";
@@ -105,6 +129,29 @@ describe("M7 Frontend RBAC, Compliance & Components", () => {
     comp.approveNote = "   ";
     await comp.approve("APPROVED");
     expect(comp.errorMsg).toBe("请填写主管审批意见");
+  });
+
+  it("offers one-image trial and requires the active video workflow", async () => {
+    const ws = useM7WorkspaceStore();
+    const media = useM7MediaStore();
+    const submit = vi.spyOn(media, "submitAndSyncImages").mockResolvedValue(undefined);
+    const images = mount(M7ImageStudio, { global: { stubs: { M7TasksPanel: true } } });
+    const trial = images.findAll("button").find((button) => button.text().includes("只试生成 1 张主图"));
+    expect(trial).toBeDefined();
+    await trial!.trigger("click");
+    expect(submit).toHaveBeenCalledWith(1);
+    images.unmount();
+    submit.mockRestore();
+
+    ws.videoSegmentMode = true;
+    ws.engines = [
+      { id: "comfyui_video", name: "short", configured: true, workflow_published: true, mode: "configured_unverified" },
+      { id: "comfyui_video_segment", name: "segment", configured: true, workflow_published: false, mode: "unconfigured" },
+    ];
+    const video = mount(M7VideoAplusView, { global: { stubs: { M7TasksPanel: true } } });
+    const generate = video.findAll("button").find((button) => button.text().includes("合成 15 秒竖屏视频"));
+    expect(generate?.attributes("disabled")).toBeDefined();
+    video.unmount();
   });
 
   it("renders relay progress, 6-tab overview, buyer preview without NaN, and RBAC gates", async () => {
@@ -162,6 +209,7 @@ describe("M7 Frontend RBAC, Compliance & Components", () => {
         description: "Reliable 5.5L kitchen air fryer.",
         specs: { capacity: "5.5L", wattage: "" },
         images: [],
+        product_reference: null,
         video: null,
         aplus_html: "",
       },

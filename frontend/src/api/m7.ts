@@ -1,7 +1,7 @@
 import { apiDownloadBinary, apiRequest } from "./client";
 
 export type PlatformCode = "amazon_us" | "shopee_th" | "tiktok_us";
-export type CategoryCode = "kitchen_appliance" | "bags_travel" | "3c_accessories" | "beauty_skincare";
+export type CategoryCode = "kitchen_appliance" | "bags_travel" | "3c_accessories" | "beauty_skincare" | "office_stationery";
 
 export interface ProductAvailableItem {
   sku: string;
@@ -11,12 +11,15 @@ export interface ProductAvailableItem {
   platform: PlatformCode;
   sale_price_usd: number | null;
   strike_price_usd: number | null;
-  origin: "M4_APPROVED" | "IN_STORE_REFRESH";
+  origin: "M4_APPROVED" | "IN_STORE_REFRESH" | "PUBLIC_REFERENCE";
   approver: string;
   decision_reason: string;
   brand_name: string;
   specs: Record<string, string>;
   selling_points: string[];
+  data_source?: "INTERNAL" | "OPEN_PUBLIC" | "MOCK" | "UNVERIFIED";
+  source_reference?: string | null;
+  generation_ready?: boolean;
   faq: {
     pain_points: string[];
     faq_pairs: Array<{ q: string; a: string }>;
@@ -54,8 +57,8 @@ export interface CopyAssetDTO {
   variant_idx: number;
   version: number;
   is_selected: boolean;
-  edit_status: "AI_GENERATED" | "MANUALLY_EDITED" | "RESTORED_ORIGINAL";
-  content_json: { text?: string; bullets?: string[]; style_label?: string };
+  edit_status: "AI_GENERATED" | "AI_POLISHED" | "MANUALLY_EDITED" | "RESTORED_ORIGINAL";
+  content_json: { text?: string; bullets?: string[]; style_label?: string; review_flags?: string[]; translation_review_required?: boolean };
   orig_content_json: { text?: string; bullets?: string[]; style_label?: string };
   scan_result_json: CopyScanResult;
   last_edited_by: string;
@@ -80,6 +83,24 @@ export interface ImageSlotDTO {
   media_url: string;
   before_media_url?: string;
   content_json: Record<string, unknown>;
+}
+
+export interface ProductReferenceDTO {
+  asset_id: string;
+  media_id: string;
+  file_name: string;
+  version: number;
+  media_url: string;
+}
+
+export interface VisualJobDTO {
+  job_id: string;
+  status: string;
+  progress: number;
+  job_type: string;
+  sku: string;
+  error_code?: string;
+  error_detail?: string;
 }
 
 export interface VideoSegmentDTO {
@@ -129,6 +150,7 @@ export interface PackageSummaryDTO {
     discount_pct: number | null;
     specs: Record<string, string>;
     images: ImageSlotDTO[];
+    product_reference: ProductReferenceDTO | null;
     video: {
       asset_id: string;
       version: number;
@@ -182,6 +204,10 @@ export interface AuditEventDTO {
 }
 
 export const m7Api = {
+  latestCopyCandidates: (sku: string, platform: PlatformCode) => apiRequest<{ slots: Record<string, CopyAssetDTO[]> }>("GET", "/copy/candidates", { params: { sku, platform } }),
+  translateCopyPreview: (assetId: string) => apiRequest<{ asset_id: string; version: number; translation_zh: string }>("POST", `/copy/assets/${encodeURIComponent(assetId)}/translate-preview`),
+  polishCopy: (jobId: string) => apiRequest<{ variants: CopyAssetDTO[]; reused: boolean }>("POST", `/copy/jobs/${encodeURIComponent(jobId)}/polish`, { timeoutMs: 120000 }),
+  listJobs: (sku: string) => apiRequest<{ items: Array<{ job_id: string; status: string; progress: number; job_type: string; error_detail?: string }> }>("GET", "/jobs", { params: { sku } }),
   getHealth: () =>
     apiRequest<{
       cloud_provider: string;
@@ -208,12 +234,14 @@ export const m7Api = {
       asset_slot: string;
       extra_must?: string[];
       extra_ban?: string[];
+      force?: boolean;
     },
     idempotencyKey: string
   ) =>
     apiRequest<{ job_id: string; variants: CopyAssetDTO[] }>("POST", "/copy/generate", {
       data: payload,
       idempotencyKey,
+      timeoutMs: 120000,
     }),
 
   scanCopy: (payload: {
@@ -239,28 +267,46 @@ export const m7Api = {
 
   getEnginesStatus: () =>
     apiRequest<{
-      engines: Array<{ id: string; name: string; configured: boolean; mode: string }>;
+      video_segment_mode: boolean;
+      engines: Array<{
+        id: string;
+        name: string;
+        configured: boolean;
+        workflow_published?: boolean;
+        mode: string;
+      }>;
     }>("GET", "/engines/status"),
+
+  uploadProductReference: (
+    payload: { sku: string; platform: PlatformCode; file_name: string; image_base64: string },
+    idempotencyKey: string
+  ) =>
+    apiRequest<ProductReferenceDTO>("POST", "/images/reference", {
+      data: payload,
+      idempotencyKey,
+    }),
 
   submitImageBatch: (
     payload: {
       sku: string;
       platform: PlatformCode;
       style: string;
+      angle: string;
       aspect: "1:1" | "4:5" | "3:4" | "16:9";
+      image_count?: number;
       avoid_terms: string[];
       ai_person_slots: number[];
       slot_notes: Record<string, string>;
     },
     idempotencyKey: string
   ) =>
-    apiRequest<{ job_id: string; status: string; progress: number }>("POST", "/images/batch", {
+    apiRequest<{ job_id: string; status: string; progress: number; expected_count?: number }>("POST", "/images/batch", {
       data: payload,
       idempotencyKey,
     }),
 
   syncJob: (jobId: string) =>
-    apiRequest<{ job_id: string; status: string; progress: number; slots: ImageSlotDTO[] }>(
+    apiRequest<{ job_id: string; status: string; progress: number; slots: ImageSlotDTO[]; error_code?: string; error_detail?: string }>(
       "POST",
       `/jobs/${encodeURIComponent(jobId)}/sync`
     ),
@@ -274,10 +320,11 @@ export const m7Api = {
       aspect: "1:1" | "4:5" | "3:4" | "16:9";
       instruction: string;
       ai_person_flag: boolean;
+      version: number;
     },
     idempotencyKey: string
   ) =>
-    apiRequest<ImageSlotDTO>("POST", `/images/slots/${slotIdx}/regenerate`, {
+    apiRequest<VisualJobDTO>("POST", `/images/slots/${slotIdx}/regenerate`, {
       data: payload,
       idempotencyKey,
     }),
@@ -291,10 +338,12 @@ export const m7Api = {
       aspect: "1:1" | "4:5" | "3:4" | "16:9";
       instruction: string;
       ai_person_flag: boolean;
+      version: number;
+      mask_png_base64: string;
     },
     idempotencyKey: string
   ) =>
-    apiRequest<ImageSlotDTO>("POST", `/images/slots/${slotIdx}/inpaint`, {
+    apiRequest<VisualJobDTO>("POST", `/images/slots/${slotIdx}/inpaint`, {
       data: payload,
       idempotencyKey,
     }),
@@ -324,18 +373,14 @@ export const m7Api = {
       voice_over?: string;
       bgm: string;
       use_m7_copy: boolean;
-      segments?: VideoSegmentDTO[];
+      segments: VideoSegmentDTO[];
     },
     idempotencyKey: string
   ) =>
     apiRequest<{
       job_id: string;
-      asset_id: string;
-      media_id: string;
-      version: number;
-      media_url: string;
-      duration_sec: number;
-      segments: VideoSegmentDTO[];
+      status: string;
+      progress: number;
     }>("POST", "/videos/generate", { data: payload, idempotencyKey }),
 
   editVideoSegment: (
@@ -356,11 +401,15 @@ export const m7Api = {
       { data: payload }
     ),
 
-  regenerateVideoSegment: (segIdx: number, payload: { sku: string; platform: PlatformCode }) =>
-    apiRequest<{ asset_id: string; version: number; segments: VideoSegmentDTO[] }>(
+  regenerateVideoSegment: (
+    segIdx: number,
+    payload: { sku: string; platform: PlatformCode },
+    idempotencyKey: string
+  ) =>
+    apiRequest<VisualJobDTO>(
       "POST",
       `/videos/segments/${segIdx}/regenerate`,
-      { data: payload }
+      { data: payload, idempotencyKey }
     ),
 
   generateAplus: (

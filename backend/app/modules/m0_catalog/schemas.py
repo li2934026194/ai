@@ -1,4 +1,5 @@
-from pydantic import BaseModel, Field
+from typing import Literal
+from pydantic import BaseModel, Field, model_validator
 
 
 class ShopCreateReq(BaseModel):
@@ -17,14 +18,22 @@ class ProductCreateReq(BaseModel):
     category_label_zh: str = "厨卫小电"
     platform: str = "amazon_us"
     brand_name: str = "CrossPilot Lab"
-    sale_price_usd: float = Field(..., gt=0)
+    sale_price_usd: float | None = Field(default=None, gt=0)
     strike_price_usd: float | None = None
-    unit_cost_usd: float = Field(default=6.5, ge=0)
+    unit_cost_usd: float | None = Field(default=None, ge=0)
     moq: int = Field(default=120, ge=1)
     pack_size: int = Field(default=60, ge=1)
     lead_time_days: int = Field(default=21, ge=1)
     specs: dict[str, str] = Field(default_factory=dict)
     selling_points: list[str] = Field(default_factory=list)
+    data_source: Literal["UNVERIFIED", "INTERNAL", "OPEN_PUBLIC", "MOCK"] = "UNVERIFIED"
+    source_reference: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def validate_source(self):
+        if self.data_source in {"INTERNAL", "OPEN_PUBLIC"} and not (self.source_reference or "").strip():
+            raise ValueError("真实商品必须填写来源凭据，例如供应商规格表编号或店铺商品链接")
+        return self
 
 
 class CostProposeReq(BaseModel):

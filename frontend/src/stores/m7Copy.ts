@@ -65,10 +65,13 @@ export function highlightCopyHtml(
 export const useM7CopyStore = defineStore("m7Copy", () => {
   const activeSlot = ref("copy_title");
   const lang = ref("en-US");
-  const extraMust = ref("CrossPilot Lab, BPA-Free");
+  const extraMust = ref("");
   const extraBan = ref("100% Best, Free Gift");
 
   const variants = ref<CopyAssetDTO[]>([]);
+  const variantsBySlot = ref<Record<string, CopyAssetDTO[]>>({});
+  function variantsForSlot(slot: string): CopyAssetDTO[] { return variantsBySlot.value[slot] || []; }
+  function activateSlot(slot: string) { activeSlot.value = slot; variants.value = variantsForSlot(slot); loadSelectedFromSummary(); }
   const editingAssetId = ref("");
   const editingText = ref("");
   const origSnapshotText = ref("");
@@ -78,6 +81,7 @@ export const useM7CopyStore = defineStore("m7Copy", () => {
   const errorMsg = ref("");
   const isConflict409 = ref(false);
   const busy = ref(false);
+  const generationProgress = ref("");
 
   let scanTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -119,29 +123,88 @@ export const useM7CopyStore = defineStore("m7Copy", () => {
     isConflict409.value = false;
   }
 
+  async function loadLatestCandidates() {
+    const ws = useM7WorkspaceStore();
+    const sku = ws.currentSku;
+    const platform = ws.platform;
+    if (!sku) return;
+    try {
+      const result = await m7Api.latestCopyCandidates(sku, platform);
+      if (ws.currentSku !== sku || ws.platform !== platform) return;
+      for (const [slot, items] of Object.entries(result.slots)) {
+        if (!variantsBySlot.value[slot]?.length) variantsBySlot.value[slot] = items;
+      }
+      variants.value = variantsForSlot(activeSlot.value);
+    } catch { /* 候选恢复失败不影响已采纳文案 */ }
+  }
+
+  async function createSlotVariants(slot: string, batchId: string, force = false): Promise<CopyAssetDTO[]> {
+    const ws = useM7WorkspaceStore();
+    generationProgress.value = `正在整理${CORE_COPY_SLOT_DEFS.find((item) => item.key === slot)?.label || slot}商品事实与草稿…`;
+    const res = await m7Api.generateCopy({
+      sku: ws.currentSku, platform: ws.platform, lang: "en-US", asset_slot: slot,
+      extra_must: parseList(extraMust.value), extra_ban: parseList(extraBan.value),
+      force,
+    }, `copy-${ws.currentSku}-${ws.platform}-${slot}-${batchId}`);
+    let result = res.variants;
+    // 后台搜索词是机械短词，不需要文案模型；也避免模型偶发 503 卡住采纳。
+    if (slot !== "copy_kw" && CORE_COPY_SLOT_DEFS.some((item) => item.key === slot)) {
+      // Four low-cost text calls only after the user explicitly starts generation.
+      generationProgress.value = `正在由文案模型生成${CORE_COPY_SLOT_DEFS.find((item) => item.key === slot)?.label || slot}的 3 个英文方案…`;
+      result = (await m7Api.polishCopy(res.job_id)).variants;
+    }
+    variantsBySlot.value[slot] = result;
+    if (activeSlot.value === slot) variants.value = result;
+    return result;
+  }
+
   async function generateVariants() {
+    busy.value = true; errorMsg.value = "";
+    const slot = activeSlot.value;
+    generationProgress.value = `正在生成${CORE_COPY_SLOT_DEFS.find((s) => s.key === slot)?.label || slot}英文方案…`;
+    try {
+      await createSlotVariants(slot, `${Date.now()}`, true);
+      useM7WorkspaceStore().showToast(`已生成 ${slot} 的 3 个英文方案`);
+    } catch (error) { errorMsg.value = (error as Error).message; }
+    finally { busy.value = false; generationProgress.value = ""; }
+  }
+
+  async function generateCompliantKeywords() {
     const ws = useM7WorkspaceStore();
     busy.value = true;
     errorMsg.value = "";
+    generationProgress.value = "正在重新生成合规搜索词（全小写、空格分隔、<250 字节）…";
     try {
-      const res = await m7Api.generateCopy(
-        {
-          sku: ws.currentSku,
-          platform: ws.platform,
-          lang: lang.value,
-          asset_slot: activeSlot.value,
-          extra_must: parseList(extraMust.value),
-          extra_ban: parseList(extraBan.value),
-        },
-        `copy-${ws.currentSku}-${ws.platform}-${activeSlot.value}-${Date.now()}`
-      );
-      variants.value = res.variants;
-      ws.showToast(`已生成 3 组 ${activeSlot.value} 候选文案`);
-    } catch (e) {
-      errorMsg.value = (e as Error).message;
+      const variants = await createSlotVariants("copy_kw", `${Date.now()}`, true);
+      activateSlot("copy_kw");
+      const passed = variants.find((variant) => variant.scan_result_json?.passed);
+      if (passed) {
+        await selectVariant(passed);
+        ws.showToast("已生成并采纳一条合规的英文搜索词");
+      } else {
+        errorMsg.value = "重新生成的搜索词仍未通过长度校验，请改用「局部修改」手填短词";
+      }
+    } catch (error) {
+      errorMsg.value = (error as Error).message;
     } finally {
       busy.value = false;
+      generationProgress.value = "";
     }
+  }
+
+  async function generateAllCoreVariants() {
+    busy.value = true; errorMsg.value = "";
+    const failures: string[] = [];
+    const batchId = `${Date.now()}`;
+    try {
+      for (const [index, slot] of CORE_COPY_SLOT_DEFS.entries()) {
+        generationProgress.value = `正在生成 ${index + 1}/4：${slot.label}（英文 3 方案）`;
+        try { await createSlotVariants(slot.key, batchId); }
+        catch (error) { failures.push(`${slot.label}：${(error as Error).message}`); }
+      }
+      if (failures.length) errorMsg.value = failures.join("；");
+      else useM7WorkspaceStore().showToast("四个板块各 3 个英文方案已生成，请逐项审核采纳");
+    } finally { busy.value = false; generationProgress.value = ""; }
   }
 
   async function autoAdopt4CoreSlots() {
@@ -191,6 +254,7 @@ export const useM7CopyStore = defineStore("m7Copy", () => {
       scanResult.value = updated.scan_result_json;
       await ws.hydrateSummary();
       ws.showToast(`已采纳 ${activeSlot.value} 写入交付清单`);
+      return true;
     } catch (e) {
       if (e instanceof M7ApiError) {
         errorMsg.value = `${e.code}: ${e.message}`;
@@ -249,6 +313,7 @@ export const useM7CopyStore = defineStore("m7Copy", () => {
       scanResult.value = updated.scan_result_json;
       await ws.hydrateSummary();
       ws.showToast("微调已保存（AI 原稿保留且旧审批已自动失效）");
+      return true;
     } catch (e) {
       if (e instanceof M7ApiError) {
         errorMsg.value = `${e.code}: ${e.message}`;
@@ -289,12 +354,32 @@ export const useM7CopyStore = defineStore("m7Copy", () => {
     }
   }
 
+  async function polishWithModel() {
+    const jobId = variants.value[0]?.job_id;
+    if (!jobId) return;
+    busy.value = true;
+    errorMsg.value = "";
+    try {
+      const result = await m7Api.polishCopy(jobId);
+      variants.value = result.variants;
+      variantsBySlot.value[activeSlot.value] = result.variants;
+      await useM7WorkspaceStore().hydrateSummary();
+      useM7WorkspaceStore().showToast("文案模型润色完成，请复核后采纳；还原可恢复事实原稿");
+    } catch (error) {
+      errorMsg.value = (error as Error).message;
+    } finally { busy.value = false; }
+  }
+
   return {
+    polishWithModel,
     activeSlot,
     lang,
     extraMust,
     extraBan,
     variants,
+    variantsBySlot,
+    variantsForSlot,
+    activateSlot,
     editingAssetId,
     editingText,
     origSnapshotText,
@@ -308,6 +393,10 @@ export const useM7CopyStore = defineStore("m7Copy", () => {
     appendMustChip,
     loadSelectedFromSummary,
     generateVariants,
+    generateCompliantKeywords,
+    generateAllCoreVariants,
+    loadLatestCandidates,
+    generationProgress,
     autoAdopt4CoreSlots,
     selectVariant,
     scheduleRealtimeScan,

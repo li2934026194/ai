@@ -20,12 +20,17 @@ const prodForm = reactive({
   category: "kitchen_appliance",
   category_label_zh: "厨卫小电",
   platform: "amazon_us",
+  brand_name: "",
+  data_source: "UNVERIFIED",
+  source_reference: "",
   sale_price_usd: 29.9,
   unit_cost_usd: 6.5,
   moq: 100,
   pack_size: 20,
   lead_time_days: 21,
 });
+const specsText = ref("");
+const sellingPointsText = ref("");
 
 const costForm = reactive({ sku: "SKU-00704", new_cost_usd: 5.15, reason: "供应商阶梯报价调整" });
 const csvText = ref(
@@ -77,7 +82,12 @@ async function load() {
 async function saveProduct() {
   errMsg.value = "";
   try {
-    await platformApi.upsertProduct(prodForm);
+    const specs = Object.fromEntries(specsText.value.split(/\r?\n/).filter((line) => line.includes(":" ) || line.includes("：")).map((line) => {
+      const index = line.search(/[:：]/);
+      return [line.slice(0, index).trim(), line.slice(index + 1).trim()];
+    }));
+    await platformApi.upsertProduct({ ...prodForm, specs,
+      selling_points: sellingPointsText.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) });
     ws.showToast(`已保存商品主档 ${prodForm.sku}`);
     showAddProd.value = false;
     prodForm.sku = "";
@@ -178,6 +188,13 @@ onMounted(() => void load());
       </div>
 
       <div v-if="showAddProd" style="background:#f8fafc;padding:12px;border-radius:8px;margin-bottom:12px;">
+        <div class="grid-2" style="margin-bottom:8px">
+          <label>真实品牌<input v-model="prodForm.brand_name" class="input" placeholder="不清楚可留空，不自动填写品牌" /></label>
+          <label>资料来源<select v-model="prodForm.data_source" class="select"><option value="UNVERIFIED">待核实</option><option value="INTERNAL">已核实的实际商品资料</option><option value="OPEN_PUBLIC">真实公开商品页面</option></select></label>
+          <label>来源凭据<input v-model="prodForm.source_reference" class="input" placeholder="商品链接、供应商规格表编号或内部商品档案编号" /></label>
+          <label>真实规格（每行 属性:值）<textarea v-model="specsText" class="textarea" /></label>
+          <label>真实卖点（每行一条）<textarea v-model="sellingPointsText" class="textarea" /></label>
+        </div>
         <div class="grid-4" style="margin-bottom:8px;">
           <div>
             <label class="field-label">SKU</label>
@@ -241,9 +258,9 @@ onMounted(() => void load());
                 <span>{{ p.name }}</span>
               </div>
             </td>
-            <td><span class="pill p-blue">{{ p.origin }}</span></td>
-            <td class="tnum">${{ p.sale_price_usd }}</td>
-            <td class="tnum">${{ p.unit_cost_usd }}</td>
+            <td><span class="pill p-blue">{{ p.data_source || 'UNVERIFIED' }}</span><small>{{ p.source_reference || '来源待核实' }}</small></td>
+            <td class="tnum">{{ p.sale_price_usd == null ? '未知' : '$' + p.sale_price_usd }}</td>
+            <td class="tnum">{{ p.unit_cost_usd == null ? '未知' : '$' + p.unit_cost_usd }}</td>
             <td class="tnum">{{ p.moq }} / {{ p.pack_size }}</td>
             <td class="tnum">{{ p.lead_time_days }} 天</td>
           </tr>

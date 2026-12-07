@@ -1,6 +1,6 @@
 import html
 import uuid
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contracts.product_catalog_contract import ProductCatalogContract
@@ -8,8 +8,7 @@ from app.core.audit import write_audit_event
 from app.core.auth_rbac import ActorContext
 from app.core.exceptions import M7Error
 from app.core.storage import FileStorage
-from app.mocks.seed_data import ensure_seed_data
-from app.modules.m7_content.adapters.local_media_adapter import LocalMediaAdapter
+from app.modules.m7_content.domain.media_bytes import read_media
 from app.modules.m7_content.models import (
     M7GenerationAsset,
     M7GenerationJob,
@@ -18,219 +17,13 @@ from app.modules.m7_content.models import (
 from app.modules.m7_content.repository import M7Repository
 from app.modules.m7_content.schemas import (
     AplusGenerateReq,
-    VideoGenerateReq,
     VideoSegmentEditReq,
 )
-
-
-def _default_segments(product_name: str, title_text: str, use_m7_copy: bool) -> list[dict]:
-    hook = title_text[:60] if (use_m7_copy and title_text) else f"Meet {product_name}"
-    return [
-        {
-            "seg_idx": 0,
-            "title": "0-3s 痛点吸睛钩子",
-            "slot_idx": 0,
-            "duration_sec": 3.0,
-            "motion": "zoom_in",
-            "sub_en": hook,
-            "sub_cn": f"3秒锁鲜/痛点直击：{product_name}",
-        },
-        {
-            "seg_idx": 1,
-            "title": "3-11s 核心卖点实拍演示",
-            "slot_idx": 2,
-            "duration_sec": 8.0,
-            "motion": "pan_left",
-            "sub_en": "Verified performance & food-grade detail",
-            "sub_cn": "核心参数与真实现场演示（严格匹配 M0-2 主档）",
-        },
-        {
-            "seg_idx": 2,
-            "title": "11-15s 行动号召收尾",
-            "slot_idx": 4,
-            "duration_sec": 4.0,
-            "motion": "zoom_out",
-            "sub_en": "Ready for daily use — shop now",
-            "sub_cn": "全套规格一目了然，立即选购",
-        },
-    ]
 
 
 class VideoAplusService:
     def __init__(self) -> None:
         self.catalog = ProductCatalogContract()
-        self.media_adapter = LocalMediaAdapter()
-
-    async def generate_video(
-        self,
-        session: AsyncSession,
-        *,
-        org_id: str,
-        req: VideoGenerateReq,
-        actor: ActorContext,
-        idempotency_key: str,
-        trace_id: str,
-    ) -> dict:
-        await ensure_seed_data(session, org_id=org_id)
-        repo = M7Repository(session)
-        product = await self.catalog.aget_product(session, org_id, req.sku)
-        if not product:
-            raise M7Error("M7-4041", f"未找到 SKU: {req.sku}", http_status=404)
-
-        # 门禁：先校验视频合成引擎是否可用；不可用时记录 FAILED 任务并抛 503 M7-5031，绝不产空 MP4，绝不删前序图文资产
-        try:
-            self.media_adapter.check_video_engine_available()
-        except M7Error as exc:
-            fail_job = M7GenerationJob(
-                job_id=f"job_{uuid.uuid4().hex[:14]}",
-                org_id=org_id,
-                sku=req.sku,
-                job_type="VIDEO_15S",
-                platform=req.platform,
-                workflow_id="wf_vid_15s_v1",
-                workflow_version="1.2.0",
-                idempotency_key=f"{idempotency_key}_{uuid.uuid4().hex[:6]}",
-                status="FAILED",
-                progress=0,
-                params_json=req.model_dump(),
-                error_code=exc.code,
-                error_detail=exc.message,
-                created_by=actor.user_id,
-            )
-            session.add(fail_job)
-            await write_audit_event(
-                session,
-                org_id=org_id,
-                sku=req.sku,
-                action="VIDEO_ENGINE_UNAVAILABLE",
-                actor_id=actor.user_id,
-                actor_role=actor.role,
-                ok=False,
-                sentence_zh=f"{actor.display_name} 触发 {req.sku} 短视频合成失败：{exc.message}（前序图文资产已完整保留）",
-                payload={"error_code": exc.code},
-                trace_id=trace_id,
-            )
-            await session.commit()
-            raise
-
-        selected = await repo.list_selected_assets(org_id, req.sku, req.platform)
-        by_slot = {a.asset_slot: a for a in selected}
-        title_text = str((by_slot.get("copy_title").content_json or {}).get("text", "")) if "copy_title" in by_slot else ""
-
-        segments = (
-            [s.model_dump() for s in req.segments]
-            if len(req.segments) == 3
-            else _default_segments(product.name, title_text, req.use_m7_copy)
-        )
-
-        # 读取已选套图字节用于 FFmpeg 分镜合成
-        storage = FileStorage()
-        img_assets = [a for a in selected if a.asset_slot.startswith("img_")]
-        media_map = await repo.list_media_for_assets(org_id, [a.asset_id for a in img_assets])
-        slot_bytes: dict[int, bytes] = {}
-        for a in img_assets:
-            m = media_map.get(a.asset_id)
-            if m and storage.exists(m.storage_key):
-                slot_bytes[int(a.asset_slot.split("_")[1])] = storage.read_bytes(m.storage_key)
-
-        vid_res = await self.media_adapter.synthesize_15s_video(
-            sku=req.sku, segments=segments, slot_image_bytes=slot_bytes
-        )
-
-        job_id = f"job_{uuid.uuid4().hex[:14]}"
-        job = M7GenerationJob(
-            job_id=job_id,
-            org_id=org_id,
-            sku=req.sku,
-            job_type="VIDEO_15S",
-            platform=req.platform,
-            workflow_id="wf_vid_15s_v1",
-            workflow_version="1.2.0",
-            idempotency_key=idempotency_key,
-            status="SUCCEEDED",
-            progress=100,
-            params_json=req.model_dump(),
-            created_by=actor.user_id,
-        )
-        session.add(job)
-        await session.flush()
-
-        asset_id = f"ast_{uuid.uuid4().hex[:14]}"
-        storage_key = f"orgs/{org_id}/{req.sku}/{req.platform}/vid_15s_{asset_id}.mp4"
-        mime, size, sha = storage.save_bytes(
-            storage_key, vid_res.video_bytes, allowed_mimes={"video/mp4"}
-        )
-
-        await session.execute(
-            update(M7GenerationAsset)
-            .where(
-                M7GenerationAsset.org_id == org_id,
-                M7GenerationAsset.sku == req.sku,
-                M7GenerationAsset.platform == req.platform,
-                M7GenerationAsset.asset_slot == "vid_15s",
-                M7GenerationAsset.is_selected.is_(True),
-                M7GenerationAsset.deleted_at.is_(None),
-            )
-            .values(is_selected=False)
-        )
-        content_payload = {"bgm": req.bgm, "use_m7_copy": req.use_m7_copy, "segments": segments}
-        asset = M7GenerationAsset(
-            asset_id=asset_id,
-            org_id=org_id,
-            sku=req.sku,
-            job_id=job_id,
-            asset_slot="vid_15s",
-            platform=req.platform,
-            lang="en-US",
-            variant_idx=0,
-            version=1,
-            is_selected=True,
-            edit_status="AI_GENERATED",
-            content_json=content_payload,
-            orig_content_json=content_payload,
-            scan_result_json={},
-            last_edited_by=actor.user_id,
-        )
-        media = M7GenerationMedia(
-            media_id=f"med_{uuid.uuid4().hex[:14]}",
-            org_id=org_id,
-            asset_id=asset_id,
-            media_kind="VIDEO",
-            mime_type=mime,
-            file_size=size,
-            sha256=sha,
-            storage_key=storage_key,
-            width=vid_res.width,
-            height=vid_res.height,
-            duration_sec=vid_res.duration_sec,
-        )
-        session.add(asset)
-        session.add(media)
-        inv = await repo.invalidate_active_approvals(org_id, req.sku, req.platform, "VIDEO_GENERATED")
-        await write_audit_event(
-            session,
-            org_id=org_id,
-            sku=req.sku,
-            action="VIDEO_15S_GENERATED",
-            actor_id=actor.user_id,
-            actor_role=actor.role,
-            ok=True,
-            sentence_zh=f"{actor.display_name} 合成了 {req.sku} 的 15 秒 9:16 短视频成片（{size} 字节）",
-            payload={"media_id": media.media_id, "invalidated_approvals": inv},
-            trace_id=trace_id,
-        )
-        await session.commit()
-        return {
-            "job_id": job_id,
-            "asset_id": asset_id,
-            "media_id": media.media_id,
-            "version": asset.version,
-            "mime_type": mime,
-            "file_size": size,
-            "duration_sec": float(vid_res.duration_sec),
-            "media_url": f"/api/v1/orgs/{org_id}/m7/media/{media.media_id}",
-            "segments": segments,
-        }
 
     async def edit_segment(
         self,
@@ -289,68 +82,6 @@ class VideoAplusService:
         await session.commit()
         return {"asset_id": vid_asset.asset_id, "version": vid_asset.version, "segments": segs}
 
-    async def regenerate_segment(
-        self,
-        session: AsyncSession,
-        *,
-        org_id: str,
-        seg_idx: int,
-        sku: str,
-        platform: str,
-        actor: ActorContext,
-        trace_id: str,
-    ) -> dict:
-        if seg_idx < 0 or seg_idx > 2:
-            raise M7Error("M7-4001", f"分镜索引越界: {seg_idx}", http_status=400)
-        # 严格校验视频合成能力
-        self.media_adapter.check_video_engine_available()
-        repo = M7Repository(session)
-        selected = await repo.list_selected_assets(org_id, sku, platform)
-        vid_asset = next((a for a in selected if a.asset_slot == "vid_15s"), None)
-        if not vid_asset:
-            raise M7Error("M7-4041", f"{sku} 尚未生成 15s 短视频", http_status=404)
-
-        segs = [dict(s) for s in ((vid_asset.content_json or {}).get("segments") or [])]
-        storage = FileStorage()
-        img_assets = [a for a in selected if a.asset_slot.startswith("img_")]
-        media_map = await repo.list_media_for_assets(org_id, [a.asset_id for a in img_assets])
-        slot_bytes = {
-            int(a.asset_slot.split("_")[1]): storage.read_bytes(media_map[a.asset_id].storage_key)
-            for a in img_assets
-            if a.asset_id in media_map and storage.exists(media_map[a.asset_id].storage_key)
-        }
-        vid_res = await self.media_adapter.synthesize_15s_video(
-            sku=sku, segments=segs, slot_image_bytes=slot_bytes
-        )
-        storage_key = f"orgs/{org_id}/{sku}/{platform}/vid_15s_seg{seg_idx}_{uuid.uuid4().hex[:8]}.mp4"
-        mime, size, sha = storage.save_bytes(
-            storage_key, vid_res.video_bytes, allowed_mimes={"video/mp4"}
-        )
-        cur_media_map = await repo.list_media_for_assets(org_id, [vid_asset.asset_id])
-        if vid_asset.asset_id in cur_media_map:
-            m = cur_media_map[vid_asset.asset_id]
-            m.mime_type = mime
-            m.file_size = size
-            m.sha256 = sha
-            m.storage_key = storage_key
-        vid_asset.version += 1
-        vid_asset.last_edited_by = actor.user_id
-        inv = await repo.invalidate_active_approvals(org_id, sku, platform, "VIDEO_SEG_REGEN")
-        await write_audit_event(
-            session,
-            org_id=org_id,
-            sku=sku,
-            action="VIDEO_SEGMENT_REGENERATED",
-            actor_id=actor.user_id,
-            actor_role=actor.role,
-            ok=True,
-            sentence_zh=f"{actor.display_name} 局部重做了 {sku} 短视频第 {seg_idx + 1} 段并重新封装 MP4（其余两段保留）",
-            payload={"seg_idx": seg_idx, "invalidated_approvals": inv},
-            trace_id=trace_id,
-        )
-        await session.commit()
-        return {"asset_id": vid_asset.asset_id, "version": vid_asset.version, "segments": segs}
-
     async def generate_aplus(
         self,
         session: AsyncSession,
@@ -361,29 +92,57 @@ class VideoAplusService:
         idempotency_key: str,
         trace_id: str,
     ) -> dict:
-        await ensure_seed_data(session, org_id=org_id)
         repo = M7Repository(session)
+        request_data = req.model_dump()
+        existing = await repo.get_job_by_idempotency(org_id, idempotency_key)
+        if existing:
+            if existing.job_type != "APLUS" or existing.sku != req.sku or existing.params_json.get("request") != request_data:
+                raise M7Error("M7-4091", "幂等键已用于不同请求", http_status=409)
+            existing_asset = await session.scalar(
+                select(M7GenerationAsset).where(
+                    M7GenerationAsset.org_id == org_id,
+                    M7GenerationAsset.job_id == existing.job_id,
+                    M7GenerationAsset.asset_slot == "aplus_page",
+                )
+            )
+            if existing_asset:
+                return {"asset_id": existing_asset.asset_id, "job_id": existing.job_id, **(existing_asset.content_json or {})}
+            raise M7Error("M7-4091", "A+ 任务记录不完整，请更换幂等键重试", http_status=409)
         product = await self.catalog.aget_product(session, org_id, req.sku)
         if not product:
             raise M7Error("M7-4041", f"未找到 SKU: {req.sku}", http_status=404)
+        if product.data_source not in {"INTERNAL", "OPEN_PUBLIC"} or not product.source_reference:
+            raise M7Error("M7-4221", "商品来源待核实，禁止组装正式商品详情", http_status=422)
 
         selected = await repo.list_selected_assets(org_id, req.sku, req.platform)
         by_slot = {a.asset_slot: a for a in selected}
-        title_txt = str((by_slot["copy_title"].content_json or {}).get("text", "")) if "copy_title" in by_slot else product.name
-        bullets_txt = str((by_slot["copy_bullets"].content_json or {}).get("text", "")) if "copy_bullets" in by_slot else "\n".join(product.selling_points)
-        desc_txt = str((by_slot["copy_desc"].content_json or {}).get("text", "")) if "copy_desc" in by_slot else "Engineered for everyday reliability with verified specs and multi-region compliance."
+        missing_copy = [slot for slot in ("copy_title", "copy_bullets", "copy_desc") if slot not in by_slot]
+        if missing_copy:
+            raise M7Error("M7-4221", f"请先采纳 M7-1 文案：{', '.join(missing_copy)}", http_status=422)
+        title_content = by_slot["copy_title"].content_json or {}
+        bullets_content = by_slot["copy_bullets"].content_json or {}
+        desc_content = by_slot["copy_desc"].content_json or {}
+        title_txt = str(title_content.get("text", "")).strip()
+        bullets = bullets_content.get("bullets")
+        if not isinstance(bullets, list):
+            bullets = str(bullets_content.get("text", "")).splitlines()
+        bullets_txt = "\n".join(str(line).strip() for line in bullets if str(line).strip())
+        desc_txt = str(desc_content.get("text", "")).strip()
+        if not title_txt or not bullets_txt or not desc_txt:
+            raise M7Error("M7-4221", "已采纳的标题、五点描述和商品详情不能为空", http_status=422)
 
-        # 消费 M7-2 实拍/生成套图（若 M7-2 尚未生成则回退静态白底商业主图）
-        img_assets = [by_slot[f"img_{i}"] for i in range(5) if f"img_{i}" in by_slot]
-        media_map = await repo.list_media_for_assets(org_id, [a.asset_id for a in img_assets]) if img_assets else {}
-        fallback_img = f"/product-images/{product.sku}.png"
+        img_assets = [by_slot.get(f"img_{i}") for i in range(5)]
+        if any(asset is None for asset in img_assets):
+            raise M7Error("M7-4221", "A+ 组装需要完整的 1+4 图片套图", http_status=422)
+        media_map = await repo.list_media_for_assets(org_id, [asset.asset_id for asset in img_assets])
+        storage = FileStorage()
         slot_urls: list[str] = []
-        for i in range(5):
-            slot_key = f"img_{i}"
-            if slot_key in by_slot and by_slot[slot_key].asset_id in media_map:
-                slot_urls.append(f"/api/v1/orgs/{org_id}/m7/media/{media_map[by_slot[slot_key].asset_id].media_id}")
-            else:
-                slot_urls.append(fallback_img)
+        for asset in img_assets:
+            media = media_map.get(asset.asset_id)
+            if not media or media.media_kind != "IMAGE":
+                raise M7Error("M7-4241", f"素材 {asset.asset_slot} 缺少有效图片媒体", http_status=424)
+            read_media(media, storage)
+            slot_urls.append(f"/api/v1/orgs/{org_id}/m7/media/{media.media_id}")
 
         # XSS 实体转义
         safe_name = html.escape(product.name)
@@ -402,7 +161,7 @@ class VideoAplusService:
             f"<tr><th>{html.escape(str(k))}</th><td>{html.escape(str(v))}</td></tr>"
             for k, v in product.specs.items()
         )
-        gallery_titles = ["Lifestyle Usage", "Core Feature", "Macro Craft", "In-Box Specs"]
+        gallery_titles = ["Product Image 01", "Product Image 02", "Product Image 03", "Product Image 04"]
         safe_gallery_cards = "".join(
             f'<div class="aplus-gal-card">'
             f'<img src="{html.escape(slot_urls[idx])}" alt="{safe_name} - {gallery_titles[idx - 1]}" />'
@@ -448,17 +207,25 @@ class VideoAplusService:
             sku=req.sku,
             job_type="APLUS",
             platform=req.platform,
-            workflow_id="wf_aplus_v1",
+            workflow_id=None,
             workflow_version="1.0.0",
-            idempotency_key=f"{idempotency_key}_{uuid.uuid4().hex[:6]}",
+            idempotency_key=idempotency_key,
             status="SUCCEEDED",
             progress=100,
-            params_json=req.model_dump(),
+            params_json={"request": request_data},
             created_by=actor.user_id,
         )
         session.add(job)
         await session.flush()
 
+        previous_versions = list((await session.scalars(select(M7GenerationAsset.version).where(
+            M7GenerationAsset.org_id == org_id,
+            M7GenerationAsset.sku == req.sku,
+            M7GenerationAsset.platform == req.platform,
+            M7GenerationAsset.asset_slot == "aplus_page",
+            M7GenerationAsset.deleted_at.is_(None),
+        ))).all())
+        next_version = max(previous_versions, default=0) + 1
         await session.execute(
             update(M7GenerationAsset)
             .where(
@@ -490,7 +257,7 @@ class VideoAplusService:
             platform=req.platform,
             lang="en-US",
             variant_idx=0,
-            version=1,
+            version=next_version,
             is_selected=True,
             edit_status="AI_GENERATED",
             content_json=content_payload,

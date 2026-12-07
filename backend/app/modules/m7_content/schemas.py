@@ -1,9 +1,10 @@
+import re
 from typing import Any, Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 PlatformCode = Literal["amazon_us", "shopee_th", "tiktok_us"]
-CategoryCode = Literal["kitchen_appliance", "bags_travel", "3c_accessories", "beauty_skincare"]
+CategoryCode = Literal["kitchen_appliance", "bags_travel", "3c_accessories", "beauty_skincare", "office_stationery"]
 
 CORE_COPY_SLOTS: tuple[str, ...] = ("copy_title", "copy_bullets", "copy_desc", "copy_kw")
 EXT_COPY_SLOTS: tuple[str, ...] = (
@@ -59,6 +60,7 @@ PLATFORM_ALIASES: dict[str, PlatformCode] = {
 }
 
 CATEGORY_ALIASES: dict[str, CategoryCode] = {
+    "office_stationery": "office_stationery",
     "kitchen_appliance": "kitchen_appliance",
     "厨卫小电": "kitchen_appliance",
     "居家小电": "kitchen_appliance",
@@ -117,6 +119,14 @@ class CopyGenerateReq(BaseModel):
     asset_slot: AssetSlotLiteral = "copy_title"
     extra_must: list[str] = Field(default_factory=list)
     extra_ban: list[str] = Field(default_factory=list)
+    force: bool = False
+
+    @field_validator("asset_slot")
+    @classmethod
+    def _copy_slot(cls, v):
+        if v not in (*CORE_COPY_SLOTS, *EXT_COPY_SLOTS):
+            raise ValueError("文案生成只支持文案槽位")
+        return v
 
     @field_validator("platform")
     @classmethod
@@ -156,10 +166,13 @@ class ImageBatchReq(BaseModel):
     sku: str = Field(..., min_length=1, max_length=64)
     platform: str = "amazon_us"
     style: str = "Studio Minimalist"
+    angle: str = "45° 立体俯拍"
     aspect: Literal["1:1", "4:5", "3:4", "16:9"] = "1:1"
+    image_count: int | None = Field(default=None, ge=1, le=5)
     avoid_terms: list[str] = Field(default_factory=lambda: ["watermark", "extra accessories"])
     ai_person_slots: list[int] = Field(default_factory=list)
     slot_notes: dict[str, str] = Field(default_factory=dict)
+    force: bool = False
 
     @field_validator("platform")
     @classmethod
@@ -174,6 +187,8 @@ class ImageSlotActionReq(BaseModel):
     aspect: Literal["1:1", "4:5", "3:4", "16:9"] = "1:1"
     instruction: str = ""
     ai_person_flag: bool = False
+    version: int = Field(..., ge=1)
+    mask_png_base64: str | None = Field(default=None, max_length=22_000_000)
 
     @field_validator("platform")
     @classmethod
@@ -211,7 +226,34 @@ class VideoGenerateReq(BaseModel):
     voice_over: str = "女声"
     bgm: str = "Upbeat Acoustic"
     use_m7_copy: bool = True
-    segments: list[VideoSegmentInput] = Field(default_factory=list)
+    force: bool = False
+    segments: list[VideoSegmentInput] = Field(..., min_length=3, max_length=3)
+
+    @field_validator("platform")
+    @classmethod
+    def _norm_plat(cls, v: str) -> PlatformCode:
+        return normalize_platform(v)
+
+    @model_validator(mode="after")
+    def _validate_storyboard(self):
+        indexes = [segment.seg_idx for segment in self.segments]
+        if sorted(indexes) != [0, 1, 2]:
+            raise ValueError("视频分镜必须按 0、1、2 各提供一段")
+        total = sum(segment.duration_sec for segment in self.segments)
+        if not 10.0 - 0.01 <= total <= 16.0 + 0.01:
+            raise ValueError("三段视频时长总和需在 10–16 秒之间")
+        if self.platform == "amazon_us" and any(
+            re.search(r"[\u3400-\u9fff]", segment.sub_en) for segment in self.segments
+        ):
+            raise ValueError("美国站视频英文字幕不能包含中文字符；中文翻译仅供页面预览")
+        return self
+
+
+class ProductReferenceUploadReq(BaseModel):
+    sku: str = Field(..., min_length=1, max_length=64)
+    platform: str = "amazon_us"
+    file_name: str = Field(..., min_length=1, max_length=128)
+    image_base64: str = Field(..., min_length=64, max_length=22_000_000)
 
     @field_validator("platform")
     @classmethod
@@ -282,3 +324,9 @@ class PackageApproveReq(BaseModel):
     @classmethod
     def _norm_plat(cls, v: str) -> PlatformCode:
         return normalize_platform(v)
+
+
+class WorkflowPublishReq(BaseModel):
+    purpose: Literal["MAIN_IMAGE", "IMAGE_EDIT", "SHORT_VIDEO", "VIDEO_SEGMENT"]
+    version: str = Field(min_length=1, max_length=32)
+    api_graph: dict[str, Any]

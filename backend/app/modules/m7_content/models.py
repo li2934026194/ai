@@ -8,6 +8,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     Numeric,
     SmallInteger,
     String,
@@ -28,6 +29,7 @@ class M7WorkflowRegistry(Base):
     __tablename__ = "m7_workflow_registry"
 
     workflow_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    org_id: Mapped[str] = mapped_column(String(64), nullable=False, default="org_demo", server_default="org_demo")
     purpose: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     version: Mapped[str] = mapped_column(String(32), nullable=False)
     adapter_type: Mapped[str] = mapped_column(String(32), nullable=False, default="CLOUD_API")
@@ -115,6 +117,18 @@ class M7GenerationAsset(Base):
     )
 
 
+class M7AgentRun(Base):
+    __tablename__ = "m7_agent_runs"
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    org_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    job_id: Mapped[str] = mapped_column(String(64), ForeignKey("m7_generation_jobs.job_id"), nullable=False, unique=True)
+    strategy: Mapped[str] = mapped_column(String(64), nullable=False)
+    facts_json: Mapped[dict] = mapped_column(JSONBCompat, nullable=False)
+    result_json: Mapped[dict] = mapped_column(JSONBCompat, nullable=False)
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+
 class M7GenerationMedia(Base):
     __tablename__ = "m7_generation_media"
     __table_args__ = (
@@ -133,6 +147,8 @@ class M7GenerationMedia(Base):
     file_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     storage_key: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    # Nullable only for legacy file-backed rows; new generation always supplies bytes.
+    file_data: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     width: Mapped[int | None] = mapped_column(Integer, nullable=True)
     height: Mapped[int | None] = mapped_column(Integer, nullable=True)
     duration_sec: Mapped[float | None] = mapped_column(Numeric(5, 2), nullable=True)

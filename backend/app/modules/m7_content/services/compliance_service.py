@@ -14,6 +14,7 @@ from app.core.auth_rbac import ActorContext
 from app.core.config import get_settings
 from app.core.exceptions import M7Error
 from app.core.storage import FileStorage
+from app.modules.m7_content.domain.media_bytes import read_media, media_exists
 from app.mocks.seed_data import ensure_seed_data
 from app.modules.m7_content.domain.rule_evaluator import RuleEvaluator
 from app.modules.m7_content.models import (
@@ -294,12 +295,12 @@ class ComplianceService:
         by_slot = {a.asset_slot: a for a in selected}
 
         # 8+N 完整度计算
-        img0_ok = "img_0" in by_slot and by_slot["img_0"].asset_id in media_map and storage.exists(media_map[by_slot["img_0"].asset_id].storage_key)
+        img0_ok = "img_0" in by_slot and by_slot["img_0"].asset_id in media_map and media_exists(media_map[by_slot["img_0"].asset_id], storage)
         img14_ok = all(
-            s in by_slot and by_slot[s].asset_id in media_map and storage.exists(media_map[by_slot[s].asset_id].storage_key)
+            s in by_slot and by_slot[s].asset_id in media_map and media_exists(media_map[by_slot[s].asset_id], storage)
             for s in ("img_1", "img_2", "img_3", "img_4")
         )
-        vid_ok = "vid_15s" in by_slot and by_slot["vid_15s"].asset_id in media_map and storage.exists(media_map[by_slot["vid_15s"].asset_id].storage_key)
+        vid_ok = "vid_15s" in by_slot and by_slot["vid_15s"].asset_id in media_map and media_exists(media_map[by_slot["vid_15s"].asset_id], storage)
         aplus_ok = "aplus_page" in by_slot
 
         core_items = [
@@ -376,6 +377,19 @@ class ComplianceService:
                         "content_json": a.content_json,
                     }
                 )
+        reference_asset = by_slot.get("product_reference")
+        reference_media = media_map.get(reference_asset.asset_id) if reference_asset else None
+        reference_image = (
+            {
+                "asset_id": reference_asset.asset_id,
+                "media_id": reference_media.media_id,
+                "file_name": (reference_asset.content_json or {}).get("file_name", ""),
+                "version": reference_asset.version,
+                "media_url": f"/api/v1/orgs/{org_id}/m7/media/{reference_media.media_id}",
+            }
+            if reference_asset and reference_media
+            else None
+        )
         video_info = None
         if vid_ok:
             va = by_slot["vid_15s"]
@@ -435,6 +449,7 @@ class ComplianceService:
                 "discount_pct": discount_pct,
                 "specs": product.specs,
                 "images": images_list,
+                "product_reference": reference_image,
                 "video": video_info,
             },
         }
@@ -599,8 +614,8 @@ class ComplianceService:
             for s in IMAGE_SLOTS:
                 a = by_slot.get(s)
                 m = media_map.get(a.asset_id) if a else None
-                if m and storage.exists(m.storage_key):
-                    zf.writestr(f"images/{s}.png", storage.read_bytes(m.storage_key))
+                if m and media_exists(m, storage):
+                    zf.writestr(f"images/{s}.png", read_media(m, storage))
 
             # 3. aplus/aplus.html
             zf.writestr("aplus/aplus.html", html_doc.encode("utf-8"))
@@ -608,8 +623,8 @@ class ComplianceService:
             # 4. video/vid_15s.mp4
             if "vid_15s" in by_slot and by_slot["vid_15s"].asset_id in media_map:
                 vm = media_map[by_slot["vid_15s"].asset_id]
-                if storage.exists(vm.storage_key):
-                    zf.writestr("video/vid_15s.mp4", storage.read_bytes(vm.storage_key))
+                if media_exists(vm, storage):
+                    zf.writestr("video/vid_15s.mp4", read_media(vm, storage))
 
             # 5. compliance_report.json
             report = {
@@ -660,5 +675,5 @@ class ComplianceService:
         if not media:
             raise M7Error("M7-4041", f"未找到媒体资源: {media_id}", http_status=404)
         storage = FileStorage()
-        data = storage.read_bytes(media.storage_key)
+        data = read_media(media, storage)
         return data, media.mime_type

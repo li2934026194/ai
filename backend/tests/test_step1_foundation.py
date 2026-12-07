@@ -175,7 +175,7 @@ async def test_rbac_9_roles_and_cross_org_isolation(test_ctx):
     assert cross.json()["code"] == "M7-4031"
 
     # JWT 签发与校验
-    tok = issue_actor_jwt("u-lin", "creator", "org_demo")
+    tok = issue_actor_jwt("usr_creator", "creator", "org_demo")
     claims = verify_actor_jwt(tok)
     assert claims["role"] == "creator"
     jwt_ok = await client.get(

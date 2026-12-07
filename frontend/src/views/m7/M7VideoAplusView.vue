@@ -1,14 +1,26 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { usePermission } from "@/composables/usePermission";
 import { useM7MediaStore } from "@/stores/m7Media";
 import { useM7WorkspaceStore } from "@/stores/m7Workspace";
+import M7TasksPanel from "@/components/M7TasksPanel.vue";
 
 const ws = useM7WorkspaceStore();
 const media = useM7MediaStore();
 const { canEdit } = usePermission();
 const videoEl = ref<HTMLVideoElement | null>(null);
 const activeSegIdx = ref(0);
+const videoEngine = computed(() => ws.engines.find((engine) => engine.id === "comfyui_video"));
+const videoWorkflowConfigured = computed(
+  () => Boolean(videoEngine.value?.configured && videoEngine.value.workflow_published)
+);
+const segmentEngine = computed(() => ws.engines.find((engine) => engine.id === "comfyui_video_segment"));
+const segmentWorkflowConfigured = computed(
+  () => Boolean(segmentEngine.value?.configured && segmentEngine.value.workflow_published)
+);
+const generationWorkflowConfigured = computed(
+  () => ws.videoSegmentMode ? segmentWorkflowConfigured.value : videoWorkflowConfigured.value
+);
 
 watch(
   () => ws.summary,
@@ -23,6 +35,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  media.stopPolling();
   if (videoEl.value) {
     videoEl.value.pause();
     videoEl.value.removeAttribute("src");
@@ -31,6 +44,7 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <M7TasksPanel />
   <div>
     <!-- 归纳 KPI 条 -->
     <div class="grid-4" style="margin-bottom:14px;">
@@ -39,7 +53,7 @@ onUnmounted(() => {
         <div class="kpi-val" :style="{ color: media.videoUrl ? '#047857' : '#b45309' }">
           {{ media.videoUrl ? "已成片" : "待合成" }}
         </div>
-        <div class="kpi-sub">{{ ws.healthInfo?.video_ready ? "FFmpeg 就绪" : "FFmpeg 未配置" }}</div>
+        <div class="kpi-sub">{{ generationWorkflowConfigured ? "视频工作流已配置（仍需实测）" : "需先发布视频分镜工作流" }}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">分镜脚本段数</div>
@@ -66,8 +80,8 @@ onUnmounted(() => {
         <div class="card">
           <div class="card-title">
             <span>15 秒短视频合成（9:16 三段分镜）</span>
-            <span class="pill" :class="ws.healthInfo?.video_ready ? 'p-green' : 'p-red'">
-              {{ ws.healthInfo?.video_ready ? "FFmpeg 就绪" : "FFmpeg 未配置" }}
+            <span class="pill" :class="generationWorkflowConfigured ? 'p-green' : 'p-red'">
+              {{ generationWorkflowConfigured ? "视频工作流已配置 · 未实测" : "视频分镜工作流未发布" }}
             </span>
           </div>
 
@@ -111,7 +125,7 @@ onUnmounted(() => {
             <button
               type="button"
               class="btn btn-primary btn-lg"
-              :disabled="!canEdit || media.busy"
+              :disabled="!canEdit || media.busy || !generationWorkflowConfigured"
               @click="media.generateVideo()"
             >
               {{ media.busy ? "合成 MP4 中..." : "🎬 合成 15 秒竖屏视频" }}
@@ -132,7 +146,7 @@ onUnmounted(() => {
           >
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
               <span class="pill p-blue">分镜预览 · {{ media.scriptStyle }}</span>
-              <span class="pill p-amber">{{ ws.healthInfo?.video_ready ? "待合成" : "未配置合成节点" }}</span>
+              <span class="pill p-amber">{{ videoWorkflowConfigured ? "待真实任务验证" : "未配置 ComfyUI 视频工作流" }}</span>
             </div>
             <div style="font-size:13px;font-weight:600;margin-bottom:4px;">
               [分镜 {{ activeSegIdx + 1 }}] {{ media.segments[activeSegIdx]?.title }} ({{ media.segments[activeSegIdx]?.motion }})
@@ -161,6 +175,9 @@ onUnmounted(() => {
               <strong class="m7-vid-seg" style="flex:1;min-width:130px;white-space:normal;word-break:break-word;">
                 {{ seg.title }} ({{ seg.duration_sec }}s)
               </strong>
+              <span class="pill" :class="segmentWorkflowConfigured ? 'p-green' : 'p-amber'">
+                {{ segmentWorkflowConfigured ? "分镜工作流已发布 · 未实测" : "需 VIDEO_SEGMENT 工作流 + FFmpeg" }}
+              </span>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
                 <button
                   type="button"
@@ -181,10 +198,10 @@ onUnmounted(() => {
                 <button
                   type="button"
                   class="btn btn-sm btn-primary"
-                  :disabled="!canEdit || media.busy || !media.videoUrl"
+                  :disabled="!canEdit || media.busy || !media.videoUrl || !segmentWorkflowConfigured"
                   @click.stop="media.regenerateSegment(seg.seg_idx)"
                 >
-                  🔄 重做本镜
+                  {{ segmentWorkflowConfigured ? "🔄 重做本镜" : "需配置分镜工作流" }}
                 </button>
               </div>
             </div>

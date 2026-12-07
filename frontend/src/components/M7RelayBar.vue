@@ -22,7 +22,7 @@ const { steps } = useRelayProgress();
           @change="ws.selectProduct(($event.target as HTMLSelectElement).value)"
         >
           <option v-for="p in ws.products" :key="p.sku" :value="p.sku">
-            {{ p.sku }} · {{ p.name }} ({{ p.origin === "M4_APPROVED" ? "M4转正" : "在售" }})
+            {{ p.sku }} · {{ p.name }} ({{ p.data_source === 'OPEN_PUBLIC' ? '公开资料' : p.data_source === 'UNVERIFIED' ? '待核实' : p.origin === "M4_APPROVED" ? "M4转正" : "商品主档" }})
           </option>
         </select>
         <select

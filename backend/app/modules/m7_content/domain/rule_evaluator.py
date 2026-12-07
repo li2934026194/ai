@@ -1,7 +1,13 @@
 from datetime import date
+import io
+import re
 from typing import Any
 
+from PIL import Image, ImageChops
+
+from app.core.exceptions import M7Error
 from app.core.storage import FileStorage
+from app.modules.m7_content.domain.media_bytes import read_media, media_exists
 from app.modules.m7_content.domain.iptc_handler import IptcMetadataHandler
 from app.modules.m7_content.domain.lexicon_scanner import LexiconScanner
 from app.modules.m7_content.models import (
@@ -42,6 +48,8 @@ class RuleEvaluator:
                 copy_issues.append(f"缺失核心文案 {slot}")
                 continue
             text_val = self._extract_copy_text(asset)
+            if rule.platform == "amazon_us" and re.search(r"[\u3400-\u9fff]", text_val):
+                copy_issues.append(f"{slot} 含中文字符；美国站上架文案必须为英文")
             res = self.scanner.scan(
                 text_val, slot=slot, rule=rule, platform=rule.platform
             )
@@ -68,8 +76,28 @@ class RuleEvaluator:
                 img_issues.append(f"缺失图位 {slot}")
                 continue
             media = media_by_asset.get(asset.asset_id)
-            if not media or not storage.exists(media.storage_key):
+            if not media or not media_exists(media, storage):
                 img_issues.append(f"{slot} 无真实磁盘媒体文件")
+                continue
+            try:
+                with Image.open(io.BytesIO(read_media(media, storage))) as source:
+                    image = source.convert("RGB")
+                width, height = image.size
+                if rule.platform == "amazon_us" and max(width, height) < 1000:
+                    img_issues.append(f"{slot} 仅 {width}×{height}；美国站图片最长边至少需 1000 像素以支持缩放")
+                if slot == "img_0" and rule.platform == "amazon_us":
+                    corners = (image.getpixel((x, y)) for x, y in ((0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)))
+                    if any(min(pixel) < 250 for pixel in corners):
+                        img_issues.append("img_0 四角不是纯白背景；需人工复核完整背景")
+                    preview = image.copy()
+                    preview.thumbnail((512, 512))
+                    mask = ImageChops.difference(preview, Image.new("RGB", preview.size, "white")).convert("L").point(lambda value: 255 if value > 18 else 0)
+                    bounds = mask.getbbox()
+                    coverage = max((bounds[2] - bounds[0]) / preview.width, (bounds[3] - bounds[1]) / preview.height) if bounds else 0
+                    if coverage < 0.85:
+                        img_issues.append(f"img_0 主体最长方向仅占画幅约 {coverage:.0%}；需达到约 85% 并人工确认")
+            except (OSError, ValueError, M7Error):
+                img_issues.append(f"{slot} 图片字节无法解码或校验")
         chk_img_passed = len(img_issues) == 0
 
         # 3. 磁盘级 IPTC/XMP 双标签真实读盘校验
@@ -77,11 +105,11 @@ class RuleEvaluator:
         for slot in IMAGE_SLOTS:
             asset = by_slot.get(slot)
             media = media_by_asset.get(asset.asset_id) if asset else None
-            if not asset or not media or not storage.exists(media.storage_key):
+            if not asset or not media or not media_exists(media, storage):
                 iptc_issues.append(f"{slot} 未就绪")
                 continue
-            ok, _ = self.iptc.verify_disk_file(
-                storage, media.storage_key, ai_person_flag=media.ai_person_flag
+            ok, _ = self.iptc.verify_bytes(
+                read_media(media, storage), ai_person_flag=media.ai_person_flag
             )
             if not ok:
                 iptc_issues.append(
@@ -107,17 +135,26 @@ class RuleEvaluator:
         # 5. 核心 8 项交付物完整度校验
         vid_asset = by_slot.get("vid_15s")
         vid_media = media_by_asset.get(vid_asset.asset_id) if vid_asset else None
-        vid_ok = bool(vid_asset and vid_media and storage.exists(vid_media.storage_key))
+        vid_ok = bool(vid_asset and vid_media and media_exists(vid_media, storage))
+        if vid_ok and rule.platform == "amazon_us":
+            vid_ok = bool(
+                vid_media.mime_type == "video/mp4"
+                and vid_media.width and vid_media.height
+                and vid_media.width >= 720 and vid_media.height >= 1280
+                and abs(vid_media.width / vid_media.height - 9 / 16) <= 0.025
+                and vid_media.duration_sec is not None
+                and 10.0 - 0.25 <= float(vid_media.duration_sec) <= 16.0 + 0.25
+            )
         aplus_ok = "aplus_page" in by_slot
         img_main_ok = (
             "img_0" in by_slot
             and by_slot["img_0"].asset_id in media_by_asset
-            and storage.exists(media_by_asset[by_slot["img_0"].asset_id].storage_key)
+            and media_exists(media_by_asset[by_slot["img_0"].asset_id], storage)
         )
         img_sub_ok = all(
             s in by_slot
             and by_slot[s].asset_id in media_by_asset
-            and storage.exists(media_by_asset[by_slot[s].asset_id].storage_key)
+            and media_exists(media_by_asset[by_slot[s].asset_id], storage)
             for s in ("img_1", "img_2", "img_3", "img_4")
         )
         copy_ok_flags = [s in by_slot for s in CORE_COPY_SLOTS]
@@ -139,7 +176,7 @@ class RuleEvaluator:
         if not aplus_ok:
             missing_deliv.append("aplus_page(A+长页)")
         if not vid_ok:
-            missing_deliv.append("vid_15s(15秒短视频)")
+            missing_deliv.append("vid_15s(缺失或未满足15秒、9:16、至少720×1280的M7预览规格)")
         chk_deliv_passed = deliverable_count == 8
 
         checks = [

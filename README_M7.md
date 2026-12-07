@@ -1,5 +1,7 @@
 # CrossPilot AI 跨境电商智能协作平台 · 快速启动与文档入口
 
+> 2026-12-03 M7 实施状态：已增加五组事实草稿、真实商品来源门禁、PostgreSQL 媒体字节存储和 ComfyUI 排队/同步接口。本机业务库迁移为 `0005_m7_media_bytes`；当前没有真实生成记录，尚无 ComfyUI，不能宣称完整验收。默认不自动造演示数据；下文旧版角色/测试数量和本地演示引擎说明仅供历史参考，以 [实施记录](docs/M7_IMPLEMENTATION_PLAN.md)、[实际接口变更](docs/M7_API_CHANGES.md) 和 [部署方案对比](docs/M7_DEPLOYMENT_COMPARISON.md) 为准。
+
 > **推荐优先阅读完整版全平台实操手册**：[`docs/05_local_operation_guide.md`](docs/05_local_operation_guide.md)（含零依赖 SQLite 极速模式、Docker Compose PG/Redis/MinIO/Celery/Milvus 全栈编排、9 角色账号密码 `crosspilot123` 与全量测试命令）。
 
 > **完整项目交付文档索引**：[`docs/00_docs_index.md`](docs/00_docs_index.md)（总需求、总概要设计、总详细设计、总测试用例与报告、实操手册）。

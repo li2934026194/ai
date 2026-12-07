@@ -100,7 +100,11 @@ async function verifyJwtLogin() {
   loginResult.value = "";
   try {
     const res = await platformApi.authLogin(loginForm.org_id, loginForm.user_id, loginForm.password);
-    loginResult.value = `登录成功：${res.user.display_name} (${res.user.role_code})，已签发 HS256 JWT (${res.access_token.slice(0, 28)}...)`;
+    ws.currentOrgId = res.user.org_id;
+    ws.currentRole = res.user.role_code;
+    ws.currentActorId = res.user.user_id;
+    await ws.bootstrap();
+    loginResult.value = `登录成功：${res.user.display_name} (${res.user.role_code})，后续请求使用该账号身份`;
     ws.showToast("真实账号密码校验通过");
   } catch (e) {
     if (axios.isAxiosError(e) && e.response) {

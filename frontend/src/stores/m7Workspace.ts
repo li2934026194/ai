@@ -1,6 +1,6 @@
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
-import { M7ApiError, setApiActorState } from "@/api/client";
+import { M7ApiError, setApiActorState, httpClient } from "@/api/client";
 import {
   m7Api,
   type AuditEventDTO,
@@ -20,7 +20,16 @@ export const useM7WorkspaceStore = defineStore("m7Workspace", () => {
   const products = ref<ProductAvailableItem[]>([]);
   const summary = ref<PackageSummaryDTO | null>(null);
   const auditEvents = ref<AuditEventDTO[]>([]);
-  const engines = ref<Array<{ id: string; name: string; configured: boolean; mode: string }>>([]);
+  const engines = ref<
+    Array<{
+      id: string;
+      name: string;
+      configured: boolean;
+      workflow_published?: boolean;
+      mode: string;
+    }>
+  >([]);
+  const videoSegmentMode = ref(true);
   const healthInfo = ref<{
     dashscope_key_configured: boolean;
     video_ready: boolean;
@@ -31,6 +40,7 @@ export const useM7WorkspaceStore = defineStore("m7Workspace", () => {
   const accessError = ref("");
   const toastMessage = ref("");
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  let mediaUrls: string[] = [];
 
   const currentProduct = computed(
     () => products.value.find((p) => p.sku === currentSku.value) || products.value[0] || null
@@ -56,6 +66,10 @@ export const useM7WorkspaceStore = defineStore("m7Workspace", () => {
   }
 
   async function switchRole(roleKey: string) {
+    if (sessionStorage.getItem("crosspilot_access_token")) {
+      showToast("已使用真实登录身份；切换岗位需使用对应账号重新登录");
+      return;
+    }
     const found = ALL_9_ROLES.find((r) => r.key === roleKey);
     currentRole.value = roleKey;
     currentActorId.value = found ? found.actorId : `u-${roleKey}`;
@@ -77,6 +91,29 @@ export const useM7WorkspaceStore = defineStore("m7Workspace", () => {
         m7Api.getPackageSummary(currentSku.value, platform.value),
         m7Api.listAuditEvents(currentSku.value),
       ]);
+      if (sumRes) {
+        const nextUrls: string[] = [];
+        const files = [
+          ...sumRes.buyer_preview.images,
+          ...(sumRes.buyer_preview.product_reference ? [sumRes.buyer_preview.product_reference] : []),
+          ...(sumRes.buyer_preview.video ? [sumRes.buyer_preview.video] : []),
+        ];
+        try {
+          for (const media of files) {
+            const original = media.media_url;
+            const response = await httpClient.get<Blob>(original, { responseType: "blob" });
+            const url = URL.createObjectURL(response.data);
+            nextUrls.push(url);
+            media.media_url = url;
+            sumRes.buyer_preview.aplus_html = sumRes.buyer_preview.aplus_html.split(original).join(url);
+          }
+        } catch (error) {
+          nextUrls.forEach((url) => URL.revokeObjectURL(url));
+          throw error;
+        }
+        mediaUrls.forEach((url) => URL.revokeObjectURL(url));
+        mediaUrls = nextUrls;
+      }
       summary.value = sumRes;
       auditEvents.value = audRes.items;
     } catch (e) {
@@ -102,6 +139,7 @@ export const useM7WorkspaceStore = defineStore("m7Workspace", () => {
       healthInfo.value = h;
       products.value = pRes.items;
       engines.value = eRes.engines;
+      videoSegmentMode.value = eRes.video_segment_mode;
       if (pRes.items.length > 0 && !pRes.items.some((x) => x.sku === currentSku.value)) {
         currentSku.value = pRes.items[0].sku;
       }
@@ -130,6 +168,7 @@ export const useM7WorkspaceStore = defineStore("m7Workspace", () => {
     summary,
     auditEvents,
     engines,
+    videoSegmentMode,
     healthInfo,
     doneCnt,
     extDoneCnt,

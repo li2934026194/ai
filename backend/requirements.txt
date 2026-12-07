@@ -9,6 +9,7 @@ aiosqlite==0.20.0
 asyncpg==0.30.0
 alembic==1.14.0
 httpx==0.28.1
+comfy-sdk==0.6.0
 pillow==11.0.0
 redis>=5.0.0
 celery>=5.4.0
